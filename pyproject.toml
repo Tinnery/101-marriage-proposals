@@ -1,0 +1,6 @@
+[project]
+name = "proposals-101"
+version = "0.1.0"
+description = "101 次求婚"
+readme = "README.md"
+requires-python = ">=3.10"

@@ -1,0 +1,80 @@
+name: Pro Infrastructure Probe
+
+on:
+  # PR and push: only run static checks (no database connection)
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/pro-infrastructure.yml'
+      - '.github/scripts/pro_infrastructure_probe.py'
+      - '.github/scripts/test_probe.py'
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/pro-infrastructure.yml'
+      - '.github/scripts/pro_infrastructure_probe.py'
+      - '.github/scripts/test_probe.py'
+
+  # Manual trigger: connect to Pro PostgreSQL and collect snapshot
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pro-infra-probe
+  cancel-in-progress: false
+
+jobs:
+  # Static checks: run on PR and push
+  static-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          pip install --quiet 'psycopg[binary]>=3.2' pytest
+
+      - name: Run probe unit tests
+        run: |
+          python -m pytest .github/scripts/test_probe.py -v
+
+  # Database probe: only run on manual trigger from protected branch
+  probe:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: dev-infrastructure
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install stunnel client
+        run: |
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::ForceIPv4=true update -qq
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::ForceIPv4=true install -y -qq stunnel4
+
+      - name: Probe Pro PostgreSQL
+        env:
+          PROPOSAL: ${{ secrets.PROPOSAL }}
+        run: |
+          pip install --quiet 'psycopg[binary]>=3.2'
+          python .github/scripts/pro_infrastructure_probe.py
+
+      - name: Upload evidence snapshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pro-db-inventory-${{ github.run_id }}
+          path: ${{ runner.temp }}/pro-evidence/*
+          if-no-files-found: warn
+          retention-days: 1
