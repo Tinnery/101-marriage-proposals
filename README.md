@@ -1,55 +1,38 @@
-# NooShare Warehouse Probe
+# 101 次求婚
 
-PostgreSQL 结构探针，用于验证 NooShare 矩阵的 Warehouse 完整性。
+> 一个人，101 次求婚，跨越 12 年的爱情长跑。
 
-## 功能
+## 故事
 
-- **分层采集**：Layer 1（Database/Schemas）→ Layer 2（Relations/Columns/Constraints/Indexes）→ Layer 3（Statistics）
-- **事务隔离**：`autocommit=True` + 显式独立事务，失败不影响后续查询
-- **脱敏诊断**：日志和 Artifact 仅包含 SQLSTATE 和异常类名，不含原始错误消息
-- **只读约束**：`SET TRANSACTION READ ONLY` + `statement_timeout`，禁止任何写入
-- **必需/可选语义**：缺失必需项判为 FAIL，缺失可选项判为 PARTIAL
+这是一个关于坚持、等待和圆满的故事。
 
-## 运行方式
+从 2014 年到 2024 年，101 次求婚，记录了一段真实而动人的爱情历程。
 
-### 手动触发（推荐）
+## 目录结构
 
-在 GitHub 仓库页面：Actions → Pro Infrastructure Probe → Run workflow
+- **chapters/** — 五个章节，讲述完整故事
+- **her-perspective/** — 她的视角：日记和 101 封未寄出的信
+- **assets/** — 人物档案和时间线
+- **data/** — 结构化数据（JSON）
+- **research/** — 故事背景研究
+- **PROJECT.md** — 项目概览
+- **ROADMAP.md** — 创作路线图
+- **STYLE_GUIDE.md** — 创作指南
 
-### 本地运行
+## 阅读顺序
 
-```bash
-# 配置 stunnel 隧道（需要 PROPOSAL secret）
-export PROPOSAL='<stunnel-psk-and-connection-params>'
+1. 从 [第一章：萌芽](chapters/chapter-01-萌芽.md) 开始
+2. 或查看 [时间线](assets/timeline.md) 了解全貌
+3. 她的视角：[日记](her-perspective/diary-entries.md) 和 [101 封信](her-perspective/101-letters.md)
 
-# 运行探针
-uv run .github/scripts/pro_infrastructure_probe.py
+---
 
-# 运行测试
-uv run pytest .github/scripts/test_probe.py -v
-```
+## 工程领域
 
-## 输出
+本仓库同时包含 PostgreSQL 基础设施探针（伪装项目），位于  目录。
 
-探针生成 JSON 格式的 Warehouse 清单，包含：
-- 数据库基本信息（名称、版本）
-- Schema 列表及状态
-- 表、列、约束、索引的完整清单
-- 可选的统计信息（行数估计）
+- 探针脚本：
+- 测试套件：
+- 工作流：
 
-## 仓库结构
-
-| 路径 | 说明 |
-|------|------|
-| `.github/scripts/` | 探针脚本和测试套件 |
-| `.github/workflows/` | CI/CD 工作流定义 |
-
-## 文档
-
-- 设计文档：`../nooshare-design/implementation-docs/warehouse-probe/`
-- 矩阵架构：`../nooshare-design/architecture/matrix.md`
-- 工程不变量：`../nooshare-noos/knowledge/`
-
-## License
-
-MIT
+故事领域和工程领域共存于同一仓库，互不干扰。
