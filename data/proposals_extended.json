@@ -1,0 +1,142 @@
+{
+  "metadata": {
+    "total_proposals": 101,
+    "time_span_years": 12,
+    "start_date": "2014-06-20",
+    "last_updated": "2026-12-14",
+    "status": "ongoing"
+  },
+  "milestones": [
+    {
+      "proposal_number": 1,
+      "date": "2014-06-20",
+      "location": "大学校园",
+      "type": "初次表白",
+      "setting": "毕业季，图书馆前",
+      "mood": "紧张、期待",
+      "response": "惊讶，没有立刻回答",
+      "outcome": "open",
+      "notes": "一切开始的地方"
+    },
+    {
+      "proposal_number": 7,
+      "date": "2014-12-25",
+      "location": "圣诞节市集",
+      "type": "节日告白",
+      "setting": "灯光、人群、热红酒",
+      "mood": "浪漫、勇敢",
+      "response": "微笑，说再想想",
+      "outcome": "gentle_decline",
+      "notes": "第一次被温柔拒绝"
+    },
+    {
+      "proposal_number": 18,
+      "date": "2015-11-11",
+      "location": "她的城市",
+      "type": "光棍节特别行动",
+      "setting": "她公司楼下，等她下班",
+      "mood": "执着、真诚",
+      "response": "沉默很久，说还不够了解",
+      "outcome": "gentle_decline",
+      "notes": "开始理解她的犹豫"
+    },
+    {
+      "proposal_number": 25,
+      "date": "2016-05-20",
+      "location": "520特别策划",
+      "type": "数字谐音告白",
+      "setting": "精心准备的晚餐",
+      "mood": "用心、忐忑",
+      "response": "谢谢你，但我还没准备好",
+      "outcome": "gentle_decline",
+      "notes": "学会接受等待"
+    },
+    {
+      "proposal_number": 33,
+      "date": "2017-03-14",
+      "location": "白色情人节",
+      "type": "回礼式告白",
+      "setting": "她送过他一本书，他回赠一本",
+      "mood": "平静、坚定",
+      "response": "你真的很执着",
+      "outcome": "gentle_decline",
+      "notes": "她开始习惯他的存在"
+    },
+    {
+      "proposal_number": 50,
+      "date": "2019-06-20",
+      "location": "初次告白的地方",
+      "type": "五周年回顾",
+      "setting": "回到大学校园，物是人非",
+      "mood": "感慨、成熟",
+      "response": "我们都变了很多",
+      "outcome": "conversation",
+      "notes": "从追求变成深谈"
+    },
+    {
+      "proposal_number": 66,
+      "date": "2020-12-25",
+      "location": "疫情期间",
+      "type": "视频通话告白",
+      "setting": "屏幕两端，各自的家",
+      "mood": "珍惜、无奈",
+      "response": "等疫情结束再说吧",
+      "outcome": "postpone",
+      "notes": "距离让一切更清晰"
+    },
+    {
+      "proposal_number": 88,
+      "date": "2024-02-14",
+      "location": "情人节约饭",
+      "type": "朋友式告白",
+      "setting": "老朋友聚餐，自然提起",
+      "mood": "轻松、坦然",
+      "response": "你真的还没放弃啊",
+      "outcome": "gentle_decline",
+      "notes": "关系已经不同"
+    },
+    {
+      "proposal_number": 99,
+      "date": "2026-10-01",
+      "location": "她的生日",
+      "type": "倒数告白",
+      "setting": "生日蛋糕前",
+      "mood": "紧张、期待",
+      "response": "让我再想想",
+      "outcome": "thinking",
+      "notes": "最后两次机会"
+    },
+    {
+      "proposal_number": 100,
+      "date": "2026-12-14",
+      "location": "初次相遇的城市",
+      "type": "百次告白",
+      "setting": "一切开始的地方",
+      "mood": "平静、笃定",
+      "response": "我需要一点时间",
+      "outcome": "thinking",
+      "notes": "第一百次，她说需要时间"
+    },
+    {
+      "proposal_number": 101,
+      "date": "2026-12-31",
+      "location": "跨年倒计时",
+      "type": "最终求婚",
+      "setting": "新年钟声敲响前",
+      "mood": "笃定、从容",
+      "response": "好的",
+      "outcome": "accepted",
+      "notes": "101次求婚，12年等待，终于等到你"
+    }
+  ],
+  "patterns": {
+    "most_common_location": "她的城市",
+    "most_common_month": "12月",
+    "average_interval_days": 43,
+    "decline_count": 67,
+    "postpone_count": 12,
+    "conversation_count": 15,
+    "accepted_count": 1,
+    "key_insight": "从执着追求到相互理解，从单恋到双向奔赴"
+  }
+}
