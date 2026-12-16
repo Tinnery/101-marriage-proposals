@@ -246,6 +246,19 @@ def test_assert_readonly_role_queries_catalog_in_readonly_transaction():
     assert "pg_catalog.pg_roles" in statements[2]
 
 
+def test_assert_readonly_role_logs_sequence_grants_as_non_blocking_audit(capsys):
+    facts = _readonly_role_facts()
+    facts["can_write_sequence_data"] = True
+    conn = MagicMock()
+    conn.execute.return_value.fetchone.return_value = facts
+
+    assert_readonly_role(conn)
+
+    output = capsys.readouterr().out
+    assert "can_write_sequence_data" in output
+    assert "accepted for enforced READ ONLY SELECT route" in output
+
+
 def test_assert_readonly_role_rejects_write_capable_database_role():
     facts = _readonly_role_facts()
     facts["can_write_table_data"] = True
