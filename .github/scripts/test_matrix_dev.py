@@ -4,20 +4,20 @@ import json
 
 import pytest
 
-from matrix_dev import CORE_REPOS, PROFILES, RequestError, SCHEMA, parse_request
+from matrix_dev import PROFILES, REPOS, RequestError, SCHEMA, parse_request
 
 
 def _request():
     return {
         "schema_version": SCHEMA,
         "profile": "unit",
-        "source_lock": {name: "a" * 40 for name in CORE_REPOS},
+        "source_lock": {name: "a" * 40 for name in REPOS},
     }
 
 
 def test_accepts_exact_seven_repo_commit_lock():
     parsed = parse_request(json.dumps(_request()))
-    assert tuple(parsed["source_lock"]) == CORE_REPOS
+    assert tuple(parsed["source_lock"]) == REPOS
     assert len(parsed["source_lock"]) == 7
 
 
@@ -61,3 +61,9 @@ def test_rejects_unexpected_request_fields():
 def test_rejects_invalid_request_envelopes(body):
     with pytest.raises(RequestError):
         parse_request(body)
+
+def test_rejects_non_string_profile():
+    request = _request()
+    request["profile"] = ["unit"]
+    with pytest.raises(RequestError, match="unsupported"):
+        parse_request(json.dumps(request))
