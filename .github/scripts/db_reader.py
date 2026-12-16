@@ -111,6 +111,22 @@ def encrypt_request_for_public_key(request: dict[str, Any], public_key_pem: byte
     return base64.b64encode(json.dumps(envelope, separators=(",", ":")).encode("utf-8")).decode("ascii")
 
 
+def assert_request_private_key_matches_repository(private_key_pem: str) -> None:
+    """Fail with a safe diagnostic if the Environment private key is not paired with the repo public key."""
+    try:
+        private_key = load_pem_private_key(private_key_pem.encode("utf-8"), password=None)
+        public_key_path = Path(__file__).with_name("db_reader_request_public.pem")
+        configured_public_key = load_pem_public_key(public_key_path.read_bytes())
+    except Exception as exc:
+        raise RequestError("configured request private key or repository public key is invalid") from exc
+    if not isinstance(private_key, rsa.RSAPrivateKey) or not isinstance(configured_public_key, rsa.RSAPublicKey):
+        raise RequestError("request key pair must use RSA")
+    if private_key.key_size < 2048 or configured_public_key.key_size < 2048:
+        raise RequestError("request key pair must be RSA 2048-bit or stronger")
+    if private_key.public_key().public_numbers() != configured_public_key.public_numbers():
+        raise RequestError("DB_READER_REQUEST_PRIVATE_KEY does not match repository request public key")
+
+
 def decrypt_request(encrypted_request_b64: str, private_key_pem: str) -> dict[str, Any]:
     """Decrypt RSA-OAEP/AES-GCM hybrid request using the Actions secret key."""
     try:
@@ -505,6 +521,7 @@ def run() -> int:
         request_private_key = os.environ.get("DB_READER_REQUEST_PRIVATE_KEY", "")
         if not request_private_key:
             raise RequestError("database read request key secret is not configured")
+        assert_request_private_key_matches_repository(request_private_key)
         spec = decrypt_request(encrypted_request, request_private_key)
 
         raw_config = os.environ.get("PROPOSAL", "")
