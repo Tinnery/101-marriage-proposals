@@ -1,0 +1,250 @@
+name: NooShare Matrix Dev Gateway
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/scripts/matrix_dev.py'
+      - '.github/scripts/test_matrix_dev.py'
+      - '.github/scripts/db_reader.py'
+      - '.github/scripts/test_db_reader.py'
+      - '.github/workflows/matrix-dev.yml'
+      - 'AGENTS.md'
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/scripts/matrix_dev.py'
+      - '.github/scripts/test_matrix_dev.py'
+      - '.github/scripts/db_reader.py'
+      - '.github/scripts/test_db_reader.py'
+      - '.github/workflows/matrix-dev.yml'
+      - 'AGENTS.md'
+  issues:
+    types: [opened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: matrix-dev-${{ github.event.issue.number || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  static-checks:
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install test dependencies
+        run: python -m pip install --quiet 'psycopg[binary]>=3.2' 'cryptography>=43' pytest
+      - name: Run 101 unit tests
+        run: >-
+          python -m pytest
+          .github/scripts/test_probe.py
+          .github/scripts/test_db_reader.py
+          .github/scripts/test_matrix_dev.py
+          -v
+
+  matrix-dev:
+    if: >-
+      github.event_name == 'issues' &&
+      github.event.action == 'opened' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.issue.user.login == 'Tinnery' &&
+      startsWith(github.event.issue.title, '[matrix-dev]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment: dev-infrastructure
+    services:
+      postgres16:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+      postgres18:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ingestion_test
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d ingestion_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout 101 controller
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+
+      - name: Validate owner-issued request
+        id: request
+        run: python .github/scripts/matrix_dev.py validate
+
+      # The Matrix read token is exposed only to this one checkout step.
+      - name: Checkout exact Matrix commits
+        env:
+          MATRIX_REPO_READ_TOKEN: ${{ secrets.MATRIX_REPO_READ_TOKEN }}
+        run: python .github/scripts/matrix_dev.py checkout
+
+      - name: Unit tests — Acquisition
+        if: ${{ steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full' }}
+        working-directory: ${{ runner.temp }}/matrix-dev/repos/nooshare-acquisition
+        run: |
+          set -euo pipefail
+          cd tong/tong-acquisition
+          uv sync --frozen --extra dev
+          uv run --frozen pytest -q
+          cd ../../finance
+          uv sync --frozen --extra dev
+          uv run --frozen pytest -q
+          cd ../capital
+          uv sync --frozen --group dev
+          uv run --frozen pytest -q
+          cd ../cninfo
+          uv sync --frozen --group dev
+          uv run --frozen pytest -q
+
+      - name: Unit and PostgreSQL integration tests — Ingestion
+        if: ${{ steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full' }}
+        working-directory: ${{ runner.temp }}/matrix-dev/repos/nooshare-ingestion
+        env:
+          INGEST_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5433/ingestion_test?sslmode=disable
+          INGEST_REQUIRE_DB_TESTS: '1'
+        run: go test ./... -count=1
+
+      - name: Unit tests — Warehouse
+        if: ${{ steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full' }}
+        working-directory: ${{ runner.temp }}/matrix-dev/repos/nooshare-warehouse
+        run: |
+          uv sync --frozen --extra dev
+          uv run --frozen pytest tests/ -v
+
+      - name: Static and unit tests — Topology
+        if: ${{ steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full' }}
+        working-directory: ${{ runner.temp }}/matrix-dev/repos/nooshare-topology
+        run: |
+          uv lock
+          uv sync --all-extras
+          uv run ruff check .
+          uv run mypy nooshare_topology tests
+          uv run pytest -v
+
+      - name: Python and Go tests — Indicators
+        if: ${{ steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full' }}
+        working-directory: ${{ runner.temp }}/matrix-dev/repos/nooshare-indicators
+        run: |
+          python -m pip install --quiet -e '.[dev]'
+          python -m pytest tests/ -v
+          cd compute/indicators
+          go build ./...
+          go test ./...
+
+      - name: PostgreSQL producer integration — Indicators
+        if: ${{ steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full' }}
+        working-directory: ${{ runner.temp }}/matrix-dev/repos/nooshare-indicators/compute/indicators
+        env:
+          ZSCORE_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+        run: go test ./... -run TestZscoreProducerAgainstDisposablePostgres -v
+
+      - name: Unit tests — Backtest
+        if: ${{ steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full' }}
+        working-directory: ${{ runner.temp }}/matrix-dev/repos/nooshare-backtest
+        run: |
+          python -m pip install --quiet -e '.[dev]'
+          python -m pytest tests/ -v
+
+      - name: Unit tests — Strategy
+        if: ${{ steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full' }}
+        working-directory: ${{ runner.temp }}/matrix-dev/repos/nooshare-strategy
+        run: |
+          python -m pip install --quiet -e ../nooshare-backtest
+          python -m pip install --quiet -e '.[dev]'
+          python -m pytest tests/ -v --ignore=tests/integration
+
+      - name: Install cross-repo integration dependencies
+        if: ${{ steps.request.outputs.profile == 'quant-db-integration' || steps.request.outputs.profile == 'full' }}
+        working-directory: ${{ runner.temp }}/matrix-dev/repos/nooshare-strategy
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ../nooshare-backtest
+          python -m pip install -e ../nooshare-warehouse
+          python -m pip install -e ../nooshare-indicators
+          python -m pip install -e '.[dev]'
+
+      - name: Cross-repo PostgreSQL integration — Strategy / Backtest / Warehouse / Indicators
+        if: ${{ steps.request.outputs.profile == 'quant-db-integration' || steps.request.outputs.profile == 'full' }}
+        working-directory: ${{ runner.temp }}/matrix-dev/repos/nooshare-strategy
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: '5432'
+          PGUSER: postgres
+          PGPASSWORD: postgres
+          BACKTEST_REQUIRE_DB: '1'
+          STRATEGY_REQUIRE_DB: '1'
+          WAREHOUSE_TEST_PG_USER: postgres
+          WAREHOUSE_TEST_PG_HOST: 127.0.0.1
+          WAREHOUSE_TEST_PG_PORT: '5432'
+          WAREHOUSE_TEST_PG_PASSWORD: postgres
+          warehouse_pg_user: postgres
+          warehouse_pg_password: postgres
+        run: |
+          set -euo pipefail
+          python -m pytest tests/integration tests/infrastructure/test_universe_dataset_persistence.py \
+            -v --junitxml="${RUNNER_TEMP}/matrix-dev/quant-db-integration.xml"
+          python - <<'PY'
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+          path = os.path.join(os.environ["RUNNER_TEMP"], "matrix-dev", "quant-db-integration.xml")
+          root = ET.parse(path).getroot()
+          suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+          counts = {
+              key: sum(int(suite.get(key, "0")) for suite in suites)
+              for key in ("tests", "skipped", "failures", "errors")
+          }
+          print("Cross-repo integration counts:", counts)
+          if counts["tests"] == 0 or counts["skipped"] or counts["failures"] or counts["errors"]:
+              sys.exit("cross-repo integration must execute tests with zero skips, failures and errors")
+          PY
+
+      - name: Publish job summary
+        if: always()
+        run: |
+          {
+            echo "## NooShare Matrix Dev Gateway"
+            echo
+            echo "Pinned source checkout is in the ephemeral runner workspace."
+            echo "No private-source Artifact is created. Test steps receive no Matrix checkout token or Pro DB credentials."
+            echo
+            echo "Selected profile: ${{ steps.request.outputs.profile }}"
+          } >> "$GITHUB_STEP_SUMMARY"
