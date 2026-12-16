@@ -18,6 +18,7 @@ from db_reader import (
     REQUEST_SCHEMA_VERSION,
     RequestError,
     assert_readonly_role,
+    assert_request_private_key_matches_repository,
     _build_select,
     _json_value,
     decrypt_request,
@@ -276,3 +277,10 @@ def test_readonly_role_rejects_elevated_privileges(flag):
 def test_readonly_role_rejects_missing_catalog_facts():
     with pytest.raises(RequestError):
         validate_readonly_role_facts(None)
+
+
+
+def test_request_private_key_mismatch_is_reported(request_keypair):
+    _, private_pem, _ = request_keypair
+    with pytest.raises(RequestError, match="does not match repository request public key"):
+        assert_request_private_key_matches_repository(private_pem)
