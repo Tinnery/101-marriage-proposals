@@ -584,10 +584,10 @@ def _authorized_schema_details(conn) -> dict[str, Any]:
         FROM pg_catalog.pg_class AS c
         JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
         WHERE n.nspname = ANY(%s)
-          AND c.relkind = ANY(%s)
+          AND c.relkind IN ('r', 'p', 'm')
         ORDER BY n.nspname, c.relname
         """,
-        (list(AUTHORIZED_SCHEMA_INVENTORY), ["r", "p", "m"]),
+        schema_params,
     ).fetchall()
 
     constraint_rows = conn.execute(
