@@ -99,6 +99,7 @@ def test_read_table_includes_database_identity_and_authorized_schema_inventory(m
         lambda _conn: {
             "database_name": "nooshare_dev",
             "database_user": "ci",
+            "current_schema": "public",
             "server_version": "PostgreSQL 16.4",
             "server_version_num": 160004,
         },
@@ -124,11 +125,30 @@ def test_read_table_includes_database_identity_and_authorized_schema_inventory(m
 
     assert result["schema_version"] == "nooshare.db-read.result.v2"
     assert result["database_identity"]["database_name"] == "nooshare_dev"
+    assert result["database_identity"]["current_schema"] == "public"
     assert result["database_identity"]["server_version_num"] == 160004
     assert result["captured_at"].endswith("+00:00")
     assert result["row_count"] == 0
     assert result["schema_inventory"] == inventory
 
+
+
+
+def test_database_identity_queries_current_schema():
+    import db_reader
+
+    conn = MagicMock()
+    expected = {
+        "database_name": "nooshare_dev",
+        "database_user": "ci",
+        "current_schema": "public",
+        "server_version": "PostgreSQL 18.1",
+        "server_version_num": 180001,
+    }
+    conn.execute.return_value.fetchone.return_value = expected
+
+    assert db_reader._database_identity(conn) == expected
+    conn.execute.assert_called_once_with(db_reader.DATABASE_IDENTITY_SQL)
 
 def test_validate_rejects_sql_injection_identifiers():
     request = _base_spec()
