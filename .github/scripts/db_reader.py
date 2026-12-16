@@ -385,13 +385,33 @@ LIMIT 500
 """
 
 
+
+
+
+def _fetch_catalog_rows(conn, statement: str, diagnostic_name: str) -> list[dict[str, Any]]:
+    """Run a catalog-only statement and expose only a safe PostgreSQL syntax diagnostic."""
+    try:
+        return conn.execute(statement).fetchall()
+    except Exception as exc:
+        if getattr(exc, "sqlstate", None) == "42601":
+            diag = getattr(exc, "diag", None)
+            primary = getattr(diag, "message_primary", None) or "syntax error"
+            position = getattr(diag, "statement_position", None) or "unknown"
+            raise RequestError(
+                f"{diagnostic_name} rejected by PostgreSQL parser: "
+                f"SQLSTATE=42601; {primary}; position={position}"
+            ) from exc
+        raise
 def read_sequence_privilege_details(conn) -> dict[str, Any]:
     """Return bounded sequence ACL metadata for the current login only."""
     with conn.transaction():
         conn.execute("SET TRANSACTION READ ONLY")
         conn.execute("SET LOCAL statement_timeout = '10s'")
-        rows = conn.execute(SEQUENCE_PRIVILEGE_DETAILS_SQL).fetchall()
-        membership_rows = conn.execute(
+        rows = _fetch_catalog_rows(
+            conn, SEQUENCE_PRIVILEGE_DETAILS_SQL, "sequence ACL catalog query"
+        )
+        membership_rows = _fetch_catalog_rows(
+            conn,
             """SELECT member_role.rolname AS role_name
                FROM pg_catalog.pg_roles login_role
                JOIN pg_catalog.pg_roles member_role
@@ -399,8 +419,9 @@ def read_sequence_privilege_details(conn) -> dict[str, Any]:
                WHERE login_role.rolname = current_user
                  AND pg_catalog.pg_has_role(login_role.oid, member_role.oid, 'USAGE')
                ORDER BY member_role.rolname
-               LIMIT 100"""
-        ).fetchall()
+               LIMIT 100""",
+            "role membership catalog query",
+        )
     return {
         "sequences": [
             {

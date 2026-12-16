@@ -19,6 +19,7 @@ from db_reader import (
     RequestError,
     assert_readonly_role,
     read_sequence_privilege_details,
+    _fetch_catalog_rows,
     assert_request_private_key_matches_repository,
     load_request_private_key,
     _build_select,
@@ -240,6 +241,21 @@ def test_assert_readonly_role_queries_catalog_in_readonly_transaction():
     assert statements[0] == "SET TRANSACTION READ ONLY"
     assert statements[1] == "SET LOCAL statement_timeout = '10s'"
     assert "pg_catalog.pg_roles" in statements[2]
+
+
+def test_catalog_syntax_diagnostic_is_safe_and_specific():
+    class FakePostgresSyntaxError(Exception):
+        sqlstate = "42601"
+        diag = type("Diag", (), {
+            "message_primary": 'syntax error at or near "owner"',
+            "statement_position": "123",
+        })()
+
+    conn = MagicMock()
+    conn.execute.side_effect = FakePostgresSyntaxError()
+
+    with pytest.raises(RequestError, match='syntax error at or near "owner"'):
+        _fetch_catalog_rows(conn, "SELECT malformed", "sequence ACL catalog query")
 
 
 def test_read_sequence_privilege_details_reads_only_catalog_in_readonly_transaction():
