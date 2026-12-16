@@ -284,3 +284,8 @@ def test_request_private_key_mismatch_is_reported(request_keypair):
     _, private_pem, _ = request_keypair
     with pytest.raises(RequestError, match="does not match repository request public key"):
         assert_request_private_key_matches_repository(private_pem)
+
+
+def test_request_private_key_rejects_malformed_pem():
+    with pytest.raises(RequestError, match="not a valid unencrypted PEM private key"):
+        assert_request_private_key_matches_repository("not a PEM key")
