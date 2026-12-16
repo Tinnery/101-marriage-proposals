@@ -247,7 +247,7 @@ def test_assert_readonly_role_rejects_write_capable_database_role():
     conn = MagicMock()
     conn.execute.return_value.fetchone.return_value = facts
 
-    with pytest.raises(RequestError):
+    with pytest.raises(RequestError, match="blocking_flags=can_write_table_data"):
         assert_readonly_role(conn)
 
 

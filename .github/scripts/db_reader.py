@@ -382,8 +382,11 @@ def validate_readonly_role_facts(facts: dict[str, Any] | None) -> None:
         raise RequestError("could not verify database role privileges")
     elevated = [name for name in FORBIDDEN_READER_ROLE_FLAGS if bool(facts.get(name))]
     if elevated:
+        # These are permission-category identifiers only; never include connection
+        # values, object names, SQL text, or database rows in the diagnostic.
         raise RequestError(
-            "configured PROPOSAL database role is not least-privilege read-only"
+            "configured PROPOSAL database role is not least-privilege read-only; "
+            f"blocking_flags={','.join(elevated)}"
         )
 
 
