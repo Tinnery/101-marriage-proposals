@@ -272,7 +272,8 @@ def test_read_sequence_privilege_details_reads_only_catalog_in_readonly_transact
     statements = [call.args[0] for call in conn.execute.call_args_list]
     assert statements[0] == "SET TRANSACTION READ ONLY"
     assert statements[1] == "SET LOCAL statement_timeout = '10s'"
-    assert "pg_catalog.aclexplode" in statements[2]
+    assert "pg_catalog.pg_class" in statements[2]
+    assert "pg_catalog.pg_has_role" in statements[3]
 
 
 def test_assert_readonly_role_rejects_write_capable_database_role():
