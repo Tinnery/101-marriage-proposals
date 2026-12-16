@@ -149,6 +149,15 @@ jobs:
         id: warehouse
         if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full') }}
         working-directory: ${{ runner.temp }}/matrix-dev/repos/nooshare-warehouse
+        run: |
+          uv sync --frozen --extra dev
+          # The live upgrade/downgrade check is a separate DB integration step below.
+          uv run --frozen pytest tests/ -v --ignore=tests/test_p0_migration.py
+
+      - name: Warehouse disposable PostgreSQL migration — upgrade / downgrade
+        id: warehouse_migration
+        if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'quant-db-integration' || steps.request.outputs.profile == 'full') }}
+        working-directory: ${{ runner.temp }}/matrix-dev/repos/nooshare-warehouse
         env:
           WAREHOUSE_TEST_PG_USER: postgres
           WAREHOUSE_TEST_PG_HOST: 127.0.0.1
@@ -159,15 +168,18 @@ jobs:
           warehouse_pg_port: '5432'
           warehouse_pg_password: postgres
         run: |
+          set -euo pipefail
           uv sync --frozen --extra dev
-          uv run --frozen pytest tests/ -v --junitxml="${RUNNER_TEMP}/matrix-dev/warehouse-tests.xml"
-          python - "${RUNNER_TEMP}/matrix-dev/warehouse-tests.xml" <<'PY'
+          uv run --frozen pytest tests/test_p0_migration.py -v --junitxml="${RUNNER_TEMP}/matrix-dev/warehouse-migration.xml"
+          python - "${RUNNER_TEMP}/matrix-dev/warehouse-migration.xml" <<'PY'
           import sys
           import xml.etree.ElementTree as ET
 
           root = ET.parse(sys.argv[1]).getroot()
+          suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+          cases = [case for suite in suites for case in suite.findall("testcase")]
           matches = [
-              case for case in root.iter("testcase")
+              case for case in cases
               if case.get("name") == "test_p0_migration_upgrade_downgrade"
           ]
           if len(matches) != 1:
@@ -287,7 +299,8 @@ jobs:
             echo "| Source checkout | ${{ steps.checkout.outcome }} |"
             echo "| Acquisition | ${{ steps.acquisition.outcome }} |"
             echo "| Ingestion | ${{ steps.ingestion.outcome }} |"
-            echo "| Warehouse | ${{ steps.warehouse.outcome }} |"
+            echo "| Warehouse unit | ${{ steps.warehouse.outcome }} |"
+            echo "| Warehouse disposable migration | ${{ steps.warehouse_migration.outcome }} |"
             echo "| Topology | ${{ steps.topology.outcome }} |"
             echo "| Indicators | ${{ steps.indicators.outcome }} |"
             echo "| Indicators PostgreSQL producer integration | ${{ steps.indicators_db.outcome }} |"
