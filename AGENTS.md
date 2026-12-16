@@ -25,21 +25,38 @@
 测试执行：
 
 ```bash
-cd .github/scripts && python -m pytest test_probe.py test_db_reader.py -v
+cd .github/scripts && python -m pytest test_probe.py test_db_reader.py test_matrix_dev.py -v
 ```
 
 ## C. 数据库安全
 
 - PostgreSQL 凭据只能从现有 GitHub Environment Secret `PROPOSAL` 注入，不得硬编码；解密私钥使用独立 Secret `DB_READER_REQUEST_PRIVATE_KEY`。
-- 只读查询复用现有 `PROPOSAL` 连接 Secret；该 Secret 中的 PostgreSQL 登录角色必须是独立的最小权限只读账号。查询程序会在每次连接后检查数据库角色权限，发现写入、建库、建表或提权能力时拒绝执行。不得为同一套连接配置重复维护 `DB_READER_PROPOSAL` Secret。
+- 数据库读取复用现有 GitHub Environment Secret `PROPOSAL` 和其中配置的 `ci` 登录角色；不得重复维护 `DB_READER_PROPOSAL` Secret。
+- 只读读取路径必须以连接级 `default_transaction_read_only=on` 和每个查询事务的 `SET TRANSACTION READ ONLY` 为执行边界。角色审计仍拒绝 superuser、建库/建角色、Schema/表写入及提权等不适合该读取路径的能力；**单独拥有 Sequence 的 `USAGE` / `UPDATE` 权限不再阻断普通白名单 SELECT**，只作为审计事实保留。查询仍须通过 SQL 构造、对象/列白名单、行数/字节数与超时限制。
+- 不得把“只读查询可用”解释为 `ci` 是全局角色级只读账号；Sequence 授权只在非只读事务或写入工作负载下有意义。
 - 不得在日志、终端输出、测试报告和提交中泄露凭据、连接信息或业务记录。
 - 数据库访问必须设置连接级只读，并在每个事务执行 `SET TRANSACTION READ ONLY`。
-- 禁止探针和只读查询程序执行 DDL、DML、任意 SQL 或任何写入操作。
+- 探针和加密只读查询程序禁止执行 DDL、DML、任意 SQL 或任何写入操作。数据库集成测试只能使用 Workflow 内临时、可丢弃的 PostgreSQL 服务；不得把生产/DEV 的 `PROPOSAL` 凭据注入被检出仓库的测试代码。
 - Public 仓库的查询请求必须加密；查询结果必须使用单次请求接收方公钥加密后才能上传 Artifact。
 - 不得将明文查询结果写入日志、Artifact、Issue、PR 或仓库文件。
 - 查询必须限定授权 Schema、已验证字段、最大行数、最大输出大小和 statement timeout。
 
-## D. 验证原则
+## D. Matrix Dev Gateway
+
+101 是 Matrix 的外部开发执行入口，不是 `workspace.yaml` 成员仓、系统设计权威或长期源码副本。它只按请求锁定的完整 Git Commit SHA 从 Matrix 仓库直接 checkout 源码、测试与 Fixture；不使用 Source Export Bundle，也不以分支名 / 当前 HEAD 代替固定 SHA。
+
+`MATRIX_REPO_READ_TOKEN` 只用于源码获取步骤，授权范围应限于 Matrix 仓库 Contents: Read。检出完成后不得保留 Git 凭据；测试步骤不得获得该 Token、`PROPOSAL` 或 `DB_READER_REQUEST_PRIVATE_KEY`。不得把私有仓库源码上传为 101 公共仓库的 Actions Artifact。
+
+跨仓测试分两类：
+- 纯代码 / 本地数据库集成测试：在 GitHub Actions 临时 Runner 和临时 PostgreSQL 服务中执行，测试结束即销毁。
+- 需要访问 Pro 数据库的只读任务：继续使用现有加密请求、白名单查询和只读事务；不执行成员仓库代码。
+- 对 Pro 数据库的写入型集成测试暂不开放。必须先有明确的隔离测试 Schema / 清理与恢复合同及独立验证；不得把 `PROPOSAL` 暴露给任意仓库测试进程。
+
+Issue 驱动的 Matrix Dev 请求必须由仓库所有者发起，使用严格 JSON Schema，且每个参与仓库提供完整 40 位 Commit SHA。只接受显式 allowlist 内的 Matrix Repo。Fixture、子模块或 LFS 内容若未完整获取，任务必须失败而不是宣称源码完整。
+
+测试执行不接受 Issue 中的任意 Shell 命令；测试 Profile 和命令映射由本仓库版本控制的可信脚本维护。报告必须列明每个 Repo 的 Commit SHA、测试命令、通过/失败/跳过数量和未运行原因。
+
+## E. 验证原则
 
 - 修改探针或只读查询程序后必须运行对应测试。
 - 测试报告必须区分实际通过、跳过和真实数据库集成验证。

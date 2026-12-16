@@ -225,8 +225,13 @@ def _readonly_role_facts():
     }
 
 
-def test_readonly_role_accepts_least_privilege_role():
-    validate_readonly_role_facts(_readonly_role_facts())
+def test_readonly_role_accepts_sequence_grants_for_readonly_transactions():
+    facts = _readonly_role_facts()
+    facts["can_write_sequence_data"] = True
+
+    # Sequence USAGE/UPDATE privileges do not invalidate this reader because
+    # every accepted query runs in an enforced READ ONLY transaction.
+    validate_readonly_role_facts(facts)
 
 
 def test_assert_readonly_role_queries_catalog_in_readonly_transaction():
@@ -239,6 +244,19 @@ def test_assert_readonly_role_queries_catalog_in_readonly_transaction():
     assert statements[0] == "SET TRANSACTION READ ONLY"
     assert statements[1] == "SET LOCAL statement_timeout = '10s'"
     assert "pg_catalog.pg_roles" in statements[2]
+
+
+def test_assert_readonly_role_logs_sequence_grants_as_non_blocking_audit(capsys):
+    facts = _readonly_role_facts()
+    facts["can_write_sequence_data"] = True
+    conn = MagicMock()
+    conn.execute.return_value.fetchone.return_value = facts
+
+    assert_readonly_role(conn)
+
+    output = capsys.readouterr().out
+    assert "can_write_sequence_data" in output
+    assert "accepted for enforced READ ONLY SELECT route" in output
 
 
 def test_assert_readonly_role_rejects_write_capable_database_role():
@@ -264,7 +282,6 @@ def test_assert_readonly_role_rejects_write_capable_database_role():
         "can_create_temp_objects",
         "can_create_schema_objects",
         "can_write_table_data",
-        "can_write_sequence_data",
         "member_of_privileged_write_role",
     ],
 )

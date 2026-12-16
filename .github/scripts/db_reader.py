@@ -360,6 +360,13 @@ WHERE r.rolname = current_user
 """
 
 
+# Sequence privileges are retained as audit facts, not a blocker for this
+# query-only route. Each query is still executed in a READ ONLY transaction,
+# and the connection defaults to read-only before any query is accepted.
+AUDIT_ONLY_READER_ROLE_FLAGS = (
+    "can_write_sequence_data",
+)
+
 FORBIDDEN_READER_ROLE_FLAGS = (
     "is_superuser",
     "can_create_database",
@@ -371,13 +378,12 @@ FORBIDDEN_READER_ROLE_FLAGS = (
     "can_create_temp_objects",
     "can_create_schema_objects",
     "can_write_table_data",
-    "can_write_sequence_data",
     "member_of_privileged_write_role",
 )
 
 
 def validate_readonly_role_facts(facts: dict[str, Any] | None) -> None:
-    """Fail closed unless the configured PROPOSAL login is a read-only role."""
+    """Reject role powers incompatible with bounded SELECT; audit sequence grants separately."""
     if not facts:
         raise RequestError("could not verify database role privileges")
     elevated = [name for name in FORBIDDEN_READER_ROLE_FLAGS if bool(facts.get(name))]
@@ -391,12 +397,23 @@ def validate_readonly_role_facts(facts: dict[str, Any] | None) -> None:
 
 
 def assert_readonly_role(conn) -> None:
-    """Check that the configured login has no database write or privilege grants."""
+    """Check role-level powers that invalidate this read route; query transactions remain READ ONLY."""
     with conn.transaction():
         conn.execute("SET TRANSACTION READ ONLY")
         conn.execute("SET LOCAL statement_timeout = '10s'")
         facts = conn.execute(READONLY_ROLE_FACTS_SQL).fetchone()
-    validate_readonly_role_facts(dict(facts) if facts else None)
+    role_facts = dict(facts) if facts else None
+    validate_readonly_role_facts(role_facts)
+    audit_flags = [
+        name for name in AUDIT_ONLY_READER_ROLE_FLAGS
+        if role_facts and bool(role_facts.get(name))
+    ]
+    if audit_flags:
+        # Permission-category identifiers only; never expose sequence names or ACL details.
+        print(
+            "DB_READ_ROLE_AUDIT: non_blocking_flags="
+            f"{','.join(audit_flags)} (accepted for enforced READ ONLY SELECT route)"
+        )
 
 
 def _relation_metadata(conn, schema: str, table: str):
