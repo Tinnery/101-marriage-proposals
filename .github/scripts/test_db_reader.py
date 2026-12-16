@@ -26,6 +26,7 @@ from db_reader import (
     encrypt_request_for_public_key,
     encrypt_result,
     parse_issue_body,
+    read_table,
     validate_query_spec,
     validate_readonly_role_facts,
 )
@@ -46,7 +47,7 @@ def request_keypair():
     return private_key, private_pem, public_pem
 
 
-def _base_spec():
+def _base_spec(include_schema_inventory: bool = False):
     return {
         "schema": "backtest",
         "table": "trade_lifecycle",
@@ -58,6 +59,7 @@ def _base_spec():
         "order_by": [{"column": "opened_date", "direction": "desc"}],
         "limit": 100,
         "offset": 0,
+        "include_schema_inventory": include_schema_inventory,
     }
 
 
@@ -71,6 +73,61 @@ def test_validate_query_spec_normalizes_defaults():
     assert spec["offset"] == 0
     assert spec["filters"] == []
     assert spec["order_by"] == []
+
+
+
+def test_validate_query_spec_inventory_opt_in_is_explicit():
+    spec = _base_spec(include_schema_inventory=True)
+    assert validate_query_spec(spec)["include_schema_inventory"] is True
+
+
+def test_validate_query_spec_rejects_non_boolean_inventory_flag():
+    request = _base_spec()
+    request["include_schema_inventory"] = "true"
+    with pytest.raises(RequestError, match="must be a boolean"):
+        validate_query_spec(request)
+
+
+def test_read_table_includes_database_identity_and_authorized_schema_inventory(monkeypatch):
+    import db_reader
+
+    conn = MagicMock()
+    conn.execute.return_value.fetchall.return_value = []
+    monkeypatch.setattr(
+        db_reader,
+        "_database_identity",
+        lambda _conn: {
+            "database_name": "nooshare_dev",
+            "database_user": "ci",
+            "server_version": "PostgreSQL 16.4",
+            "server_version_num": 160004,
+        },
+    )
+    inventory = {
+        "schemas": ["market", "strategy_lab", "backtest", "tong"],
+        "table_count": 43,
+        "column_count": 400,
+        "tables": [{"schema": "market", "table": "listing", "columns": [{"name": "listing_id"}]}],
+    }
+    monkeypatch.setattr(db_reader, "_authorized_schema_inventory", lambda _conn: inventory)
+    monkeypatch.setattr(db_reader, "_relation_metadata", lambda *_args: ({"listing_id"}, ["listing_id"]))
+
+    spec = validate_query_spec({
+        "schema": "market",
+        "table": "listing",
+        "columns": ["listing_id"],
+        "filters": [{"column": "listing_id", "op": "is_null"}],
+        "limit": 1,
+        "include_schema_inventory": True,
+    })
+    result = read_table(conn, spec)
+
+    assert result["schema_version"] == "nooshare.db-read.result.v2"
+    assert result["database_identity"]["database_name"] == "nooshare_dev"
+    assert result["database_identity"]["server_version_num"] == 160004
+    assert result["captured_at"].endswith("+00:00")
+    assert result["row_count"] == 0
+    assert result["schema_inventory"] == inventory
 
 
 def test_validate_rejects_sql_injection_identifiers():

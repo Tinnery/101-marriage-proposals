@@ -16,7 +16,7 @@ import re
 import secrets
 import sys
 import tempfile
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -32,7 +32,7 @@ from psycopg.rows import dict_row
 # Reuse the already-tested Pro stunnel and secret parsing implementation.
 from pro_infrastructure_probe import parse_infra_config, start_stunnel
 
-SCHEMA_VERSION = "nooshare.db-read.result.v1"
+SCHEMA_VERSION = "nooshare.db-read.result.v2"
 REQUEST_SCHEMA_VERSION = "nooshare.db-read.request.v1"
 ENVELOPE_SCHEMA_VERSION = "nooshare.db-read.envelope.v1"
 AAD = b"nooshare-db-read:v1"
@@ -41,6 +41,9 @@ MAX_OFFSET = 100_000
 MAX_RESULT_BYTES = 4 * 1024 * 1024
 MAX_FILTERS = 32
 MAX_COLUMNS = 128
+MAX_INVENTORY_TABLES = 300
+MAX_INVENTORY_COLUMNS = 8000
+AUTHORIZED_SCHEMA_INVENTORY = ("market", "strategy_lab", "backtest", "tong")
 IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
 SYSTEM_SCHEMAS = {"pg_catalog", "information_schema"}
 ALLOWED_RELKINDS = {"r", "p", "m"}  # table, partitioned table, materialized view
@@ -176,7 +179,10 @@ def decrypt_request(encrypted_request_b64: str, private_key_pem: str) -> dict[st
 
 
 def validate_query_spec(spec: dict[str, Any]) -> dict[str, Any]:
-    allowed = {"schema", "table", "columns", "filters", "order_by", "limit", "offset"}
+    allowed = {
+        "schema", "table", "columns", "filters", "order_by", "limit", "offset",
+        "include_schema_inventory",
+    }
     unknown = set(spec) - allowed
     if unknown:
         raise RequestError("query specification contains unsupported fields")
@@ -185,6 +191,10 @@ def validate_query_spec(spec: dict[str, Any]) -> dict[str, Any]:
     table = _validate_identifier(spec.get("table"), "table")
     if schema in SYSTEM_SCHEMAS or schema.startswith("pg_toast") or schema.startswith("pg_temp"):
         raise RequestError("system schemas are not queryable")
+
+    include_schema_inventory = spec.get("include_schema_inventory", False)
+    if not isinstance(include_schema_inventory, bool):
+        raise RequestError("include_schema_inventory must be a boolean")
 
     columns = spec.get("columns")
     if not isinstance(columns, list) or not columns or len(columns) > MAX_COLUMNS:
@@ -240,8 +250,8 @@ def validate_query_spec(spec: dict[str, Any]) -> dict[str, Any]:
         "schema": schema, "table": table, "columns": columns,
         "filters": normalized_filters, "order_by": normalized_order,
         "limit": limit, "offset": offset,
+        "include_schema_inventory": include_schema_inventory,
     }
-
 
 def _build_select(spec: dict[str, Any], available_columns: set[str], primary_key: list[str]):
     """Build a parameterized SELECT; identifiers are quoted, values are bound."""
@@ -457,23 +467,115 @@ def _relation_metadata(conn, schema: str, table: str):
     return columns, primary_key
 
 
+DATABASE_IDENTITY_SQL = """
+SELECT
+    current_database() AS database_name,
+    current_user AS database_user,
+    current_setting('server_version') AS server_version,
+    current_setting('server_version_num')::integer AS server_version_num,
+    inet_server_addr()::text AS server_address,
+    inet_server_port() AS server_port,
+    pg_postmaster_start_time() AS postmaster_started_at,
+    pg_is_in_recovery() AS is_standby
+"""
+
+
+def _database_identity(conn) -> dict[str, Any]:
+    """Capture the actual PostgreSQL database and server identity in a READ ONLY transaction."""
+    row = conn.execute(DATABASE_IDENTITY_SQL).fetchone()
+    if row is None:
+        raise RequestError("database identity could not be captured")
+    return {key: _json_value(value) for key, value in dict(row).items()}
+
+
+def _authorized_schema_inventory(conn) -> dict[str, Any]:
+    """Return bounded table/column metadata for Warehouse-authorized schemas only."""
+    rows = conn.execute(
+        """
+        SELECT
+            c.table_schema,
+            c.table_name,
+            c.ordinal_position,
+            c.column_name,
+            c.data_type,
+            c.udt_name,
+            c.is_nullable,
+            c.character_maximum_length,
+            c.numeric_precision,
+            c.numeric_scale
+        FROM information_schema.columns AS c
+        JOIN information_schema.tables AS t
+          ON t.table_schema = c.table_schema
+         AND t.table_name = c.table_name
+        WHERE c.table_schema = ANY(%s)
+          AND t.table_type = 'BASE TABLE'
+        ORDER BY c.table_schema, c.table_name, c.ordinal_position
+        """,
+        (list(AUTHORIZED_SCHEMA_INVENTORY),),
+    ).fetchall()
+
+    if len(rows) > MAX_INVENTORY_COLUMNS:
+        raise RequestError("authorized schema inventory exceeds its column limit")
+
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for row in rows:
+        key = (row["table_schema"], row["table_name"])
+        grouped.setdefault(key, []).append({
+            "ordinal_position": row["ordinal_position"],
+            "name": row["column_name"],
+            "data_type": row["data_type"],
+            "udt_name": row["udt_name"],
+            "is_nullable": row["is_nullable"] == "YES",
+            "character_maximum_length": row["character_maximum_length"],
+            "numeric_precision": row["numeric_precision"],
+            "numeric_scale": row["numeric_scale"],
+        })
+
+    if len(grouped) > MAX_INVENTORY_TABLES:
+        raise RequestError("authorized schema inventory exceeds its table limit")
+
+    tables = [
+        {"schema": schema, "table": table, "columns": columns}
+        for (schema, table), columns in sorted(grouped.items())
+    ]
+    return {
+        "schemas": list(AUTHORIZED_SCHEMA_INVENTORY),
+        "table_count": len(tables),
+        "column_count": len(rows),
+        "tables": tables,
+    }
+
+
 def read_table(conn, spec: dict[str, Any]) -> dict[str, Any]:
-    """Read a bounded page in a single explicit read-only transaction."""
+    """Read a bounded page plus database identity in a single READ ONLY transaction."""
     with conn.transaction():
         conn.execute("SET TRANSACTION READ ONLY")
         conn.execute("SET LOCAL statement_timeout = '15s'")
         conn.execute("SET LOCAL lock_timeout = '3s'")
         conn.execute("SET LOCAL idle_in_transaction_session_timeout = '30s'")
+        captured_at = datetime.now(timezone.utc).isoformat()
+        database_identity = _database_identity(conn)
+        schema_inventory = (
+            _authorized_schema_inventory(conn)
+            if spec["include_schema_inventory"]
+            else None
+        )
         available_columns, primary_key = _relation_metadata(conn, spec["schema"], spec["table"])
         statement, parameters = _build_select(spec, available_columns, primary_key)
         rows = conn.execute(statement, parameters).fetchall()
         normalized_rows = [{k: _json_value(v) for k, v in row.items()} for row in rows]
+
     result = {
         "schema_version": SCHEMA_VERSION,
+        "captured_at": captured_at,
+        "database_identity": database_identity,
         "query": spec,
         "row_count": len(normalized_rows),
         "rows": normalized_rows,
     }
+    if schema_inventory is not None:
+        result["schema_inventory"] = schema_inventory
+
     encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if len(encoded) > MAX_RESULT_BYTES:
         raise RequestError("query result exceeds the 4 MiB output limit; reduce columns or limit")
