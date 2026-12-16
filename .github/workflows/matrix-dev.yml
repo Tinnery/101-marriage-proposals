@@ -149,9 +149,36 @@ jobs:
         id: warehouse
         if: ${{ steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full' }}
         working-directory: ${{ runner.temp }}/matrix-dev/repos/nooshare-warehouse
+        env:
+          WAREHOUSE_TEST_PG_USER: postgres
+          WAREHOUSE_TEST_PG_HOST: 127.0.0.1
+          WAREHOUSE_TEST_PG_PORT: '5432'
+          WAREHOUSE_TEST_PG_PASSWORD: postgres
+          warehouse_pg_user: postgres
+          warehouse_pg_host: 127.0.0.1
+          warehouse_pg_port: '5432'
+          warehouse_pg_password: postgres
         run: |
           uv sync --frozen --extra dev
-          uv run --frozen pytest tests/ -v
+          uv run --frozen pytest tests/ -v --junitxml="${RUNNER_TEMP}/matrix-dev/warehouse-tests.xml"
+          python - "${RUNNER_TEMP}/matrix-dev/warehouse-tests.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          root = ET.parse(sys.argv[1]).getroot()
+          matches = [
+              case for case in root.iter("testcase")
+              if case.get("name") == "test_p0_migration_upgrade_downgrade"
+          ]
+          if len(matches) != 1:
+              sys.exit(f"expected exactly one Warehouse disposable migration test; found {len(matches)}")
+          case = matches[0]
+          if case.find("skipped") is not None:
+              sys.exit("Warehouse disposable migration test was skipped")
+          if case.find("failure") is not None or case.find("error") is not None:
+              sys.exit("Warehouse disposable migration test failed")
+          print("Warehouse disposable upgrade/downgrade migration test: passed (not skipped)")
+          PY
 
       - name: Static and unit tests — Topology
         id: topology
