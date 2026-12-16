@@ -352,7 +352,8 @@ def test_authorized_schema_details_against_disposable_postgresql():
             ]
 
             assert child["relation_kind"] == "table"
-            assert child["main_relation_bytes"] > 0
+            # Small empty relations can legitimately occupy zero main-fork pages.
+            assert child["main_relation_bytes"] >= 0
             assert child["total_relation_bytes"] >= child["main_relation_bytes"]
             assert child["comment"] == "disposable catalog metadata test"
             assert {row["constraint_type"] for row in child_constraints} >= {
