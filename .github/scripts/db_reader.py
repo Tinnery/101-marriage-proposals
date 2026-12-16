@@ -360,84 +360,6 @@ WHERE r.rolname = current_user
 """
 
 
-SEQUENCE_PRIVILEGE_DETAILS_SQL = """
-SELECT
-    n.nspname AS schema_name,
-    c.relname AS sequence_name,
-    pg_catalog.pg_get_userbyid(c.relowner) AS owner,
-    pg_catalog.has_sequence_privilege(r.oid, c.oid, 'USAGE') AS has_usage,
-    pg_catalog.has_sequence_privilege(r.oid, c.oid, 'UPDATE') AS has_update,
-    c.relacl::text AS raw_acl
-FROM pg_catalog.pg_roles r
-JOIN pg_catalog.pg_class c ON c.relkind = 'S'
-JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-WHERE r.rolname = current_user
-  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
-  AND n.nspname NOT LIKE 'pg_toast%'
-  AND n.nspname NOT LIKE 'pg_temp_%'
-  AND (
-      c.relowner = r.oid
-      OR pg_catalog.has_sequence_privilege(r.oid, c.oid, 'USAGE')
-      OR pg_catalog.has_sequence_privilege(r.oid, c.oid, 'UPDATE')
-  )
-ORDER BY n.nspname, c.relname
-LIMIT 500
-"""
-
-
-
-
-
-def _fetch_catalog_rows(conn, statement: str, diagnostic_name: str) -> list[dict[str, Any]]:
-    """Run a catalog-only statement and expose only a safe PostgreSQL syntax diagnostic."""
-    try:
-        return conn.execute(statement).fetchall()
-    except Exception as exc:
-        if getattr(exc, "sqlstate", None) == "42601":
-            diag = getattr(exc, "diag", None)
-            primary = getattr(diag, "message_primary", None) or "syntax error"
-            position = getattr(diag, "statement_position", None) or "unknown"
-            raise RequestError(
-                f"{diagnostic_name} rejected by PostgreSQL parser: "
-                f"SQLSTATE=42601; {primary}; position={position}"
-            ) from exc
-        raise
-def read_sequence_privilege_details(conn) -> dict[str, Any]:
-    """Return bounded sequence ACL metadata for the current login only."""
-    with conn.transaction():
-        conn.execute("SET TRANSACTION READ ONLY")
-        conn.execute("SET LOCAL statement_timeout = '10s'")
-        rows = _fetch_catalog_rows(
-            conn, SEQUENCE_PRIVILEGE_DETAILS_SQL, "sequence ACL catalog query"
-        )
-        membership_rows = _fetch_catalog_rows(
-            conn,
-            """SELECT member_role.rolname AS role_name
-               FROM pg_catalog.pg_roles login_role
-               JOIN pg_catalog.pg_roles member_role
-                 ON member_role.oid <> login_role.oid
-               WHERE login_role.rolname = current_user
-                 AND pg_catalog.pg_has_role(login_role.oid, member_role.oid, 'USAGE')
-               ORDER BY member_role.rolname
-               LIMIT 100""",
-            "role membership catalog query",
-        )
-    return {
-        "sequences": [
-            {
-                "schema": row["schema_name"],
-                "sequence": row["sequence_name"],
-                "owner": row["owner"],
-                "has_usage": bool(row["has_usage"]),
-                "has_update": bool(row["has_update"]),
-                "raw_acl": row["raw_acl"],
-            }
-            for row in rows
-        ],
-        "inherited_roles": [row["role_name"] for row in membership_rows],
-    }
-
-
 FORBIDDEN_READER_ROLE_FLAGS = (
     "is_superuser",
     "can_create_database",
@@ -644,16 +566,7 @@ def run() -> int:
                 )
                 try:
                     # Check actual database-role privileges before reading any business relation.
-                    try:
-                        assert_readonly_role(conn)
-                    except RequestError as role_error:
-                        if "can_write_sequence_data" in str(role_error):
-                            details = read_sequence_privilege_details(conn)
-                            raise RequestError(
-                                f"{role_error}; sequence_details="
-                                f"{json.dumps(details, ensure_ascii=False, separators=(',', ':'))}"
-                            ) from role_error
-                        raise
+                    assert_readonly_role(conn)
                     result = read_table(conn, spec)
                 finally:
                     conn.close()
