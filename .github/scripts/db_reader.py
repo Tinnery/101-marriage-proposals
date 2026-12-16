@@ -385,7 +385,7 @@ LIMIT 500
 """
 
 
-def read_sequence_privilege_details(conn) -> list[dict[str, Any]]:
+def read_sequence_privilege_details(conn) -> dict[str, Any]:
     """Return bounded sequence ACL metadata for the current login only."""
     with conn.transaction():
         conn.execute("SET TRANSACTION READ ONLY")
