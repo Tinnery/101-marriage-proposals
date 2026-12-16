@@ -7,7 +7,7 @@ from decimal import Decimal
 from uuid import UUID
 
 import pytest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -18,6 +18,7 @@ from db_reader import (
     REQUEST_SCHEMA_VERSION,
     RequestError,
     assert_readonly_role,
+    read_sequence_privilege_details,
     assert_request_private_key_matches_repository,
     load_request_private_key,
     _build_select,
@@ -239,6 +240,33 @@ def test_assert_readonly_role_queries_catalog_in_readonly_transaction():
     assert statements[0] == "SET TRANSACTION READ ONLY"
     assert statements[1] == "SET LOCAL statement_timeout = '10s'"
     assert "pg_catalog.pg_roles" in statements[2]
+
+
+def test_read_sequence_privilege_details_reads_only_catalog_in_readonly_transaction():
+    conn = MagicMock()
+    conn.execute.return_value.fetchall.return_value = [{
+        "schema_name": "market",
+        "sequence_name": "daily_bar_id_seq",
+        "owner": "warehouse_owner",
+        "has_usage": True,
+        "has_update": False,
+        "effective_grants": ["ci:USAGE"],
+    }]
+
+    details = read_sequence_privilege_details(conn)
+
+    assert details == [{
+        "schema": "market",
+        "sequence": "daily_bar_id_seq",
+        "owner": "warehouse_owner",
+        "has_usage": True,
+        "has_update": False,
+        "effective_grants": ["ci:USAGE"],
+    }]
+    statements = [call.args[0] for call in conn.execute.call_args_list]
+    assert statements[0] == "SET TRANSACTION READ ONLY"
+    assert statements[1] == "SET LOCAL statement_timeout = '10s'"
+    assert "pg_catalog.aclexplode" in statements[2]
 
 
 def test_assert_readonly_role_rejects_write_capable_database_role():

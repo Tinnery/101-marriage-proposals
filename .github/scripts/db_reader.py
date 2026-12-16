@@ -360,6 +360,75 @@ WHERE r.rolname = current_user
 """
 
 
+SEQUENCE_PRIVILEGE_DETAILS_SQL = """\\
+SELECT
+    n.nspname AS schema_name,
+    c.relname AS sequence_name,
+    pg_catalog.pg_get_userbyid(c.relowner) AS owner,
+    pg_catalog.has_sequence_privilege(r.oid, c.oid, 'USAGE') AS has_usage,
+    pg_catalog.has_sequence_privilege(r.oid, c.oid, 'UPDATE') AS has_update,
+    COALESCE(
+        array_agg(
+            DISTINCT (
+                CASE WHEN acl.grantee = 0 THEN 'PUBLIC'
+                     ELSE COALESCE(grantee_role.rolname, 'unknown_role')
+                END || ':' || acl.privilege_type
+            )
+            ORDER BY (
+                CASE WHEN acl.grantee = 0 THEN 'PUBLIC'
+                     ELSE COALESCE(grantee_role.rolname, 'unknown_role')
+                END || ':' || acl.privilege_type
+            )
+        ) FILTER (
+            WHERE acl.privilege_type IN ('USAGE', 'UPDATE')
+              AND CASE
+                    WHEN acl.grantee = 0 THEN TRUE
+                    ELSE pg_catalog.pg_has_role(r.oid, acl.grantee, 'USAGE')
+                  END
+        ),
+        ARRAY[]::text[]
+    ) AS effective_grants
+FROM pg_catalog.pg_roles r
+JOIN pg_catalog.pg_class c ON c.relkind = 'S'
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+LEFT JOIN LATERAL pg_catalog.aclexplode(
+    COALESCE(c.relacl, pg_catalog.acldefault('S', c.relowner))
+) acl ON TRUE
+LEFT JOIN pg_catalog.pg_roles grantee_role ON grantee_role.oid = acl.grantee
+WHERE r.rolname = current_user
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND n.nspname NOT LIKE 'pg_toast%'
+  AND n.nspname NOT LIKE 'pg_temp_%'
+  AND (
+      c.relowner = r.oid
+      OR pg_catalog.has_sequence_privilege(r.oid, c.oid, 'USAGE')
+      OR pg_catalog.has_sequence_privilege(r.oid, c.oid, 'UPDATE')
+  )
+GROUP BY n.nspname, c.relname, c.relowner, r.oid, c.oid
+ORDER BY n.nspname, c.relname
+LIMIT 100
+"""
+
+
+def read_sequence_privilege_details(conn) -> list[dict[str, Any]]:
+    """Return bounded sequence ACL metadata for the current login only."""
+    with conn.transaction():
+        conn.execute("SET TRANSACTION READ ONLY")
+        conn.execute("SET LOCAL statement_timeout = '10s'")
+        rows = conn.execute(SEQUENCE_PRIVILEGE_DETAILS_SQL).fetchall()
+    return [
+        {
+            "schema": row["schema_name"],
+            "sequence": row["sequence_name"],
+            "owner": row["owner"],
+            "has_usage": bool(row["has_usage"]),
+            "has_update": bool(row["has_update"]),
+            "effective_grants": list(row["effective_grants"] or []),
+        }
+        for row in rows
+    ]
+
+
 FORBIDDEN_READER_ROLE_FLAGS = (
     "is_superuser",
     "can_create_database",
@@ -566,7 +635,16 @@ def run() -> int:
                 )
                 try:
                     # Check actual database-role privileges before reading any business relation.
-                    assert_readonly_role(conn)
+                    try:
+                        assert_readonly_role(conn)
+                    except RequestError as role_error:
+                        if "can_write_sequence_data" in str(role_error):
+                            details = read_sequence_privilege_details(conn)
+                            raise RequestError(
+                                f"{role_error}; sequence_details="
+                                f"{json.dumps(details, ensure_ascii=False, separators=(',', ':'))}"
+                            ) from role_error
+                        raise
                     result = read_table(conn, spec)
                 finally:
                     conn.close()
