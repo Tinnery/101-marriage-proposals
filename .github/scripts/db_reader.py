@@ -43,6 +43,9 @@ MAX_FILTERS = 32
 MAX_COLUMNS = 128
 MAX_INVENTORY_TABLES = 300
 MAX_INVENTORY_COLUMNS = 8000
+MAX_INVENTORY_CONSTRAINTS = 3000
+MAX_INVENTORY_INDEXES = 3000
+MAX_INVENTORY_TRIGGERS = 1000
 AUTHORIZED_SCHEMA_INVENTORY = ("market", "strategy_lab", "backtest", "tong")
 IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
 SYSTEM_SCHEMAS = {"pg_catalog", "information_schema"}
@@ -181,7 +184,7 @@ def decrypt_request(encrypted_request_b64: str, private_key_pem: str) -> dict[st
 def validate_query_spec(spec: dict[str, Any]) -> dict[str, Any]:
     allowed = {
         "schema", "table", "columns", "filters", "order_by", "limit", "offset",
-        "include_schema_inventory",
+        "include_schema_inventory", "include_schema_details",
     }
     unknown = set(spec) - allowed
     if unknown:
@@ -195,6 +198,10 @@ def validate_query_spec(spec: dict[str, Any]) -> dict[str, Any]:
     include_schema_inventory = spec.get("include_schema_inventory", False)
     if not isinstance(include_schema_inventory, bool):
         raise RequestError("include_schema_inventory must be a boolean")
+
+    include_schema_details = spec.get("include_schema_details", False)
+    if not isinstance(include_schema_details, bool):
+        raise RequestError("include_schema_details must be a boolean")
 
     columns = spec.get("columns")
     if not isinstance(columns, list) or not columns or len(columns) > MAX_COLUMNS:
@@ -251,6 +258,7 @@ def validate_query_spec(spec: dict[str, Any]) -> dict[str, Any]:
         "filters": normalized_filters, "order_by": normalized_order,
         "limit": limit, "offset": offset,
         "include_schema_inventory": include_schema_inventory,
+        "include_schema_details": include_schema_details,
     }
 
 def _build_select(spec: dict[str, Any], available_columns: set[str], primary_key: list[str]):
@@ -547,6 +555,138 @@ def _authorized_schema_inventory(conn) -> dict[str, Any]:
     }
 
 
+def _authorized_schema_details(conn) -> dict[str, Any]:
+    """Return bounded pg_catalog structure metadata for Warehouse-authorized schemas.
+
+    This deliberately returns no business rows and accepts no caller-supplied SQL,
+    relation names, expressions, or schema list. Estimated rows come from
+    pg_class.reltuples and are explicitly approximate.
+    """
+    schema_params = (list(AUTHORIZED_SCHEMA_INVENTORY),)
+
+    relation_rows = conn.execute(
+        """
+        SELECT
+            n.nspname AS schema_name,
+            c.relname AS table_name,
+            CASE c.relkind
+                WHEN 'r' THEN 'table'
+                WHEN 'p' THEN 'partitioned_table'
+                WHEN 'm' THEN 'materialized_view'
+            END AS relation_kind,
+            CASE WHEN c.reltuples >= 0
+                 THEN c.reltuples::bigint
+                 ELSE NULL
+            END AS estimated_row_count,
+            pg_catalog.pg_relation_size(c.oid)::bigint AS main_relation_bytes,
+            pg_catalog.pg_total_relation_size(c.oid)::bigint AS total_relation_bytes,
+            pg_catalog.obj_description(c.oid, 'pg_class') AS comment
+        FROM pg_catalog.pg_class AS c
+        JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+        WHERE n.nspname = ANY(%s)
+          AND c.relkind IN ('r', 'p', 'm')
+        ORDER BY n.nspname, c.relname
+        """,
+        schema_params,
+    ).fetchall()
+
+    constraint_rows = conn.execute(
+        """
+        SELECT
+            n.nspname AS schema_name,
+            t.relname AS table_name,
+            con.conname AS constraint_name,
+            CASE con.contype
+                WHEN 'p' THEN 'primary_key'
+                WHEN 'f' THEN 'foreign_key'
+                WHEN 'u' THEN 'unique'
+                WHEN 'c' THEN 'check'
+                WHEN 'x' THEN 'exclusion'
+                ELSE con.contype::text
+            END AS constraint_type,
+            pg_catalog.pg_get_constraintdef(con.oid, true) AS definition,
+            refn.nspname AS referenced_schema,
+            reft.relname AS referenced_table,
+            con.condeferrable AS is_deferrable,
+            con.condeferred AS initially_deferred
+        FROM pg_catalog.pg_constraint AS con
+        JOIN pg_catalog.pg_class AS t ON t.oid = con.conrelid
+        JOIN pg_catalog.pg_namespace AS n ON n.oid = t.relnamespace
+        LEFT JOIN pg_catalog.pg_class AS reft
+          ON reft.oid = con.confrelid AND con.confrelid <> 0
+        LEFT JOIN pg_catalog.pg_namespace AS refn ON refn.oid = reft.relnamespace
+        WHERE n.nspname = ANY(%s)
+          AND con.contype IN ('p', 'f', 'u', 'c', 'x')
+        ORDER BY n.nspname, t.relname, con.conname
+        """,
+        schema_params,
+    ).fetchall()
+
+    index_rows = conn.execute(
+        """
+        SELECT
+            n.nspname AS schema_name,
+            t.relname AS table_name,
+            i.relname AS index_name,
+            x.indisprimary AS is_primary,
+            x.indisunique AS is_unique,
+            x.indisvalid AS is_valid,
+            pg_catalog.pg_get_indexdef(i.oid) AS definition
+        FROM pg_catalog.pg_index AS x
+        JOIN pg_catalog.pg_class AS t ON t.oid = x.indrelid
+        JOIN pg_catalog.pg_namespace AS n ON n.oid = t.relnamespace
+        JOIN pg_catalog.pg_class AS i ON i.oid = x.indexrelid
+        WHERE n.nspname = ANY(%s)
+        ORDER BY n.nspname, t.relname, i.relname
+        """,
+        schema_params,
+    ).fetchall()
+
+    trigger_rows = conn.execute(
+        """
+        SELECT
+            n.nspname AS schema_name,
+            c.relname AS table_name,
+            tg.tgname AS trigger_name,
+            tg.tgenabled AS enabled_state,
+            pg_catalog.pg_get_triggerdef(tg.oid, true) AS definition
+        FROM pg_catalog.pg_trigger AS tg
+        JOIN pg_catalog.pg_class AS c ON c.oid = tg.tgrelid
+        JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+        WHERE n.nspname = ANY(%s)
+          AND NOT tg.tgisinternal
+        ORDER BY n.nspname, c.relname, tg.tgname
+        """,
+        schema_params,
+    ).fetchall()
+
+    limits = (
+        (relation_rows, MAX_INVENTORY_TABLES, "table"),
+        (constraint_rows, MAX_INVENTORY_CONSTRAINTS, "constraint"),
+        (index_rows, MAX_INVENTORY_INDEXES, "index"),
+        (trigger_rows, MAX_INVENTORY_TRIGGERS, "trigger"),
+    )
+    for rows, limit, label in limits:
+        if len(rows) > limit:
+            raise RequestError(f"authorized schema {label} metadata exceeds its limit")
+
+    return {
+        "schemas": list(AUTHORIZED_SCHEMA_INVENTORY),
+        "table_count": len(relation_rows),
+        "constraint_count": len(constraint_rows),
+        "index_count": len(index_rows),
+        "trigger_count": len(trigger_rows),
+        "estimated_row_count_note": (
+            "estimated_row_count uses pg_class.reltuples and may be stale; "
+            "it is not an exact COUNT(*)."
+        ),
+        "tables": [{k: _json_value(v) for k, v in dict(row).items()} for row in relation_rows],
+        "constraints": [{k: _json_value(v) for k, v in dict(row).items()} for row in constraint_rows],
+        "indexes": [{k: _json_value(v) for k, v in dict(row).items()} for row in index_rows],
+        "triggers": [{k: _json_value(v) for k, v in dict(row).items()} for row in trigger_rows],
+    }
+
+
 def read_table(conn, spec: dict[str, Any]) -> dict[str, Any]:
     """Read a bounded page plus database identity in a single READ ONLY transaction."""
     with conn.transaction():
@@ -559,6 +699,11 @@ def read_table(conn, spec: dict[str, Any]) -> dict[str, Any]:
         schema_inventory = (
             _authorized_schema_inventory(conn)
             if spec["include_schema_inventory"]
+            else None
+        )
+        schema_details = (
+            _authorized_schema_details(conn)
+            if spec["include_schema_details"]
             else None
         )
         available_columns, primary_key = _relation_metadata(conn, spec["schema"], spec["table"])
@@ -576,6 +721,8 @@ def read_table(conn, spec: dict[str, Any]) -> dict[str, Any]:
     }
     if schema_inventory is not None:
         result["schema_inventory"] = schema_inventory
+    if schema_details is not None:
+        result["schema_details"] = schema_details
 
     encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if len(encoded) > MAX_RESULT_BYTES:
