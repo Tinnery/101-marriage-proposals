@@ -111,24 +111,41 @@ def encrypt_request_for_public_key(request: dict[str, Any], public_key_pem: byte
     return base64.b64encode(json.dumps(envelope, separators=(",", ":")).encode("utf-8")).decode("ascii")
 
 
-def assert_request_private_key_matches_repository(private_key_pem: str) -> None:
-    """Fail with a safe diagnostic if the Environment private key is not paired with the repo public key."""
+def load_request_private_key(private_key_value: str):
+    """Load a raw PEM or a single-line Base64 encoding of the PEM private key."""
+    normalized = private_key_value.lstrip("\ufeff").strip()
+    if not normalized.startswith("-----BEGIN "):
+        try:
+            decoded = base64.b64decode(normalized, validate=True)
+            normalized = decoded.decode("utf-8").lstrip("\ufeff").strip()
+        except Exception as exc:
+            raise RequestError(
+                "DB_READER_REQUEST_PRIVATE_KEY must be a complete PEM private key or single-line Base64-encoded PEM"
+            ) from exc
+    normalized = normalized.replace("\r\n", "\n")
     try:
-        normalized_private_pem = private_key_pem.lstrip("\\ufeff").strip().replace("\\r\\n", "\\n")
-        private_key = load_pem_private_key(normalized_private_pem.encode("utf-8"), password=None)
+        private_key = load_pem_private_key(normalized.encode("utf-8"), password=None)
     except Exception as exc:
         raise RequestError(
-            "DB_READER_REQUEST_PRIVATE_KEY is not a valid unencrypted PEM private key; preserve the complete PEM and real line breaks"
+            "DB_READER_REQUEST_PRIVATE_KEY is not a valid unencrypted PEM private key"
         ) from exc
+    if not isinstance(private_key, rsa.RSAPrivateKey) or private_key.key_size < 2048:
+        raise RequestError("request decryption key must be RSA 2048-bit or stronger")
+    return private_key
+
+
+def assert_request_private_key_matches_repository(private_key_pem: str) -> None:
+    """Fail with a safe diagnostic if the Environment private key is not paired with the repo public key."""
+    private_key = load_request_private_key(private_key_pem)
     try:
         public_key_path = Path(__file__).with_name("db_reader_request_public.pem")
         configured_public_key = load_pem_public_key(public_key_path.read_bytes())
     except Exception as exc:
         raise RequestError("repository request public key file is invalid") from exc
-    if not isinstance(private_key, rsa.RSAPrivateKey) or not isinstance(configured_public_key, rsa.RSAPublicKey):
-        raise RequestError("request key pair must use RSA")
-    if private_key.key_size < 2048 or configured_public_key.key_size < 2048:
-        raise RequestError("request key pair must be RSA 2048-bit or stronger")
+    if not isinstance(configured_public_key, rsa.RSAPublicKey):
+        raise RequestError("repository request public key must use RSA")
+    if configured_public_key.key_size < 2048:
+        raise RequestError("repository request public key must be RSA 2048-bit or stronger")
     if private_key.public_key().public_numbers() != configured_public_key.public_numbers():
         raise RequestError("DB_READER_REQUEST_PRIVATE_KEY does not match repository request public key")
 
@@ -139,9 +156,7 @@ def decrypt_request(encrypted_request_b64: str, private_key_pem: str) -> dict[st
         envelope = json.loads(_b64decode(encrypted_request_b64, "encrypted_request_b64"))
         if envelope.get("schema_version") != ENVELOPE_SCHEMA_VERSION:
             raise RequestError("unsupported encrypted request envelope")
-        private_key = load_pem_private_key(private_key_pem.encode("utf-8"), password=None)
-        if not isinstance(private_key, rsa.RSAPrivateKey) or private_key.key_size < 2048:
-            raise RequestError("request decryption key must be RSA 2048-bit or stronger")
+        private_key = load_request_private_key(private_key_pem)
         wrapped_key = _b64decode(envelope["wrapped_key_b64"], "wrapped_key_b64")
         nonce = _b64decode(envelope["nonce_b64"], "nonce_b64")
         ciphertext = _b64decode(envelope["ciphertext_b64"], "ciphertext_b64")

@@ -19,6 +19,7 @@ from db_reader import (
     RequestError,
     assert_readonly_role,
     assert_request_private_key_matches_repository,
+    load_request_private_key,
     _build_select,
     _json_value,
     decrypt_request,
@@ -287,5 +288,13 @@ def test_request_private_key_mismatch_is_reported(request_keypair):
 
 
 def test_request_private_key_rejects_malformed_pem():
-    with pytest.raises(RequestError, match="not a valid unencrypted PEM private key"):
-        assert_request_private_key_matches_repository("not a PEM key")
+    with pytest.raises(RequestError, match="single-line Base64-encoded PEM"):
+        load_request_private_key("not a PEM key")
+
+
+def test_request_private_key_accepts_single_line_base64(request_keypair):
+    _, private_pem, _ = request_keypair
+    encoded = base64.b64encode(private_pem.encode("utf-8")).decode("ascii")
+    raw_key = load_request_private_key(private_pem)
+    encoded_key = load_request_private_key(encoded)
+    assert raw_key.private_numbers() == encoded_key.private_numbers()
