@@ -417,25 +417,6 @@ def read_sequence_privilege_details(conn) -> dict[str, Any]:
     }
 
 
-def read_sequence_privilege_details(conn) -> list[dict[str, Any]]:
-    """Return bounded sequence ACL metadata for the current login only."""
-    with conn.transaction():
-        conn.execute("SET TRANSACTION READ ONLY")
-        conn.execute("SET LOCAL statement_timeout = '10s'")
-        rows = conn.execute(SEQUENCE_PRIVILEGE_DETAILS_SQL).fetchall()
-    return [
-        {
-            "schema": row["schema_name"],
-            "sequence": row["sequence_name"],
-            "owner": row["owner"],
-            "has_usage": bool(row["has_usage"]),
-            "has_update": bool(row["has_update"]),
-            "grant_role": row["grant_role"],
-            "privilege": row["privilege"],
-        }
-        for row in rows
-    ]
-
 FORBIDDEN_READER_ROLE_FLAGS = (
     "is_superuser",
     "can_create_database",
