@@ -1,10 +1,19 @@
 from __future__ import annotations
 
+import base64
 import json
 
 import pytest
 
-from matrix_dev import PROFILES, REPOS, RequestError, SCHEMA, load_request, parse_request
+from matrix_dev import (
+    PROFILES,
+    REPOS,
+    RequestError,
+    SCHEMA,
+    load_request,
+    parse_request,
+    write_source_manifest,
+)
 
 
 def _request():
@@ -102,3 +111,24 @@ def test_load_request_rejects_untrusted_issue_context(tmp_path, monkeypatch, kwa
     _write_event(tmp_path, monkeypatch, **kwargs)
     with pytest.raises(RequestError, match=message):
         load_request()
+
+def test_write_source_manifest_publishes_durable_step_output(tmp_path):
+    output = tmp_path / "github-output.txt"
+    root = tmp_path / "matrix-dev"
+    root.mkdir()
+    manifest = {
+        "schema_version": "nooshare.matrix-dev.source-manifest.v1",
+        "profile": "quant-db-integration",
+        "source_lock_sha256": "a" * 64,
+        "repositories": [{"repository": "Tinnery/nooshare-warehouse", "commit": "b" * 40}],
+        "source_export_used": False,
+        "private_source_artifact_uploaded": False,
+    }
+
+    write_source_manifest(root, manifest, str(output))
+
+    persisted = json.loads((root / "source-manifest.json").read_text(encoding="utf-8"))
+    output_value = output.read_text(encoding="utf-8").strip().split("=", 1)[1]
+    assert persisted == manifest
+    assert json.loads(base64.b64decode(output_value)) == manifest
+

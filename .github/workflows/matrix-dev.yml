@@ -311,12 +311,13 @@ jobs:
             echo "Private source is checked out directly into this ephemeral runner. No source Artifact is uploaded."
             echo "Only the checkout step receives MATRIX_REPO_READ_TOKEN. Test steps receive no Matrix token, PROPOSAL or DB reader key."
           } >> "$GITHUB_STEP_SUMMARY"
-          manifest="$RUNNER_TEMP/matrix-dev/source-manifest.json"
-          if [ -f "$manifest" ]; then
-            python - "$manifest" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          source_manifest_b64="${{ steps.checkout.outputs.source_manifest_b64 }}"
+          if [ -n "$source_manifest_b64" ]; then
+            python - "$source_manifest_b64" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import base64
           import json
           import sys
-          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          data = json.loads(base64.b64decode(sys.argv[1]))
           print()
           print("### Exact source revisions")
           print()
@@ -330,6 +331,8 @@ jobs:
           print()
           print(f"Source lock SHA-256: {data['source_lock_sha256']}")
           PY
+          elif [ "${{ steps.checkout.outcome }}" = "success" ]; then
+            echo "Source checkout succeeded; manifest output was unavailable. See the checkout log for verified commit SHAs." >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "Source checkout manifest unavailable; checkout did not complete." >> "$GITHUB_STEP_SUMMARY"
+            echo "Source checkout did not complete; no repository revisions were executed." >> "$GITHUB_STEP_SUMMARY"
           fi
