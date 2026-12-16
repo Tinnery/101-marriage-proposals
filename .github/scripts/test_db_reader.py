@@ -1,0 +1,203 @@
+from __future__ import annotations
+
+import base64
+import json
+from datetime import date
+from decimal import Decimal
+from uuid import UUID
+
+import pytest
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+from db_reader import (
+    AAD,
+    ENVELOPE_SCHEMA_VERSION,
+    REQUEST_SCHEMA_VERSION,
+    RequestError,
+    _build_select,
+    _json_value,
+    decrypt_request,
+    encrypt_request_for_public_key,
+    encrypt_result,
+    parse_issue_body,
+    validate_query_spec,
+)
+
+
+@pytest.fixture(scope="module")
+def request_keypair():
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    private_pem = private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+    public_pem = private_key.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    return private_key, private_pem, public_pem
+
+
+def _base_spec():
+    return {
+        "schema": "backtest",
+        "table": "trade_lifecycle",
+        "columns": ["trade_id", "listing_id", "net_pnl", "net_return"],
+        "filters": [
+            {"column": "backtest_run_id", "op": "eq", "value": "brun-test"},
+            {"column": "status", "op": "in", "value": ["CLOSED", "OPEN"]},
+        ],
+        "order_by": [{"column": "opened_date", "direction": "desc"}],
+        "limit": 100,
+        "offset": 0,
+    }
+
+
+def test_validate_query_spec_normalizes_defaults():
+    spec = validate_query_spec({
+        "schema": "market",
+        "table": "daily_bar",
+        "columns": ["listing_id", "trade_date", "close"],
+    })
+    assert spec["limit"] == 200
+    assert spec["offset"] == 0
+    assert spec["filters"] == []
+    assert spec["order_by"] == []
+
+
+def test_validate_rejects_sql_injection_identifiers():
+    request = _base_spec()
+    request["table"] = 'trade_lifecycle; DROP TABLE users'
+    with pytest.raises(RequestError):
+        validate_query_spec(request)
+
+
+def test_validate_rejects_system_schema():
+    request = _base_spec()
+    request["schema"] = "pg_catalog"
+    with pytest.raises(RequestError):
+        validate_query_spec(request)
+
+
+def test_validate_rejects_unknown_fields_and_raw_sql():
+    request = _base_spec()
+    request["sql"] = "SELECT * FROM backtest.trade_lifecycle"
+    with pytest.raises(RequestError):
+        validate_query_spec(request)
+
+
+def test_validate_caps_limit_offset_and_filters():
+    request = _base_spec()
+    request["limit"] = 1001
+    with pytest.raises(RequestError):
+        validate_query_spec(request)
+    request = _base_spec()
+    request["offset"] = 100001
+    with pytest.raises(RequestError):
+        validate_query_spec(request)
+    request = _base_spec()
+    request["filters"] = [{"column": "id", "op": "in", "value": list(range(101))}]
+    with pytest.raises(RequestError):
+        validate_query_spec(request)
+
+
+def test_build_select_uses_quoted_identifiers_and_bound_values():
+    spec = validate_query_spec(_base_spec())
+    statement, params = _build_select(
+        spec,
+        {"trade_id", "listing_id", "net_pnl", "net_return", "backtest_run_id", "status", "opened_date"},
+        ["trade_id"],
+    )
+    rendered = statement.as_string(None)
+    assert '"backtest"."trade_lifecycle"' in rendered
+    assert '"trade_id"' in rendered
+    assert "%s" in rendered
+    assert "brun-test" not in rendered
+    assert params == ["brun-test", "CLOSED", "OPEN", 100, 0]
+
+
+def test_build_select_uses_primary_key_for_stable_offset_paging():
+    spec = validate_query_spec({
+        "schema": "backtest",
+        "table": "cash_ledger",
+        "columns": ["seq", "cash_delta"],
+        "offset": 20,
+        "limit": 50,
+    })
+    statement, params = _build_select(spec, {"seq", "cash_delta"}, ["seq"])
+    assert 'ORDER BY "seq" ASC' in statement.as_string(None)
+    assert params == [50, 20]
+
+
+def test_offset_without_order_or_primary_key_is_rejected():
+    spec = validate_query_spec({
+        "schema": "public",
+        "table": "unkeyed_view",
+        "columns": ["value"],
+        "offset": 1,
+    })
+    with pytest.raises(RequestError):
+        _build_select(spec, {"value"}, [])
+
+
+def test_encrypt_request_and_decrypt_roundtrip(request_keypair):
+    _, private_pem, public_pem = request_keypair
+    encrypted = encrypt_request_for_public_key(_base_spec(), public_pem)
+    decrypted = decrypt_request(encrypted, private_pem)
+    assert decrypted == validate_query_spec(_base_spec())
+
+
+def test_parse_issue_body_accepts_only_expected_shape(request_keypair):
+    _, _, public_pem = request_keypair
+    body = json.dumps({
+        "schema_version": REQUEST_SCHEMA_VERSION,
+        "encrypted_request_b64": base64.b64encode(b"opaque").decode("ascii"),
+        "result_public_key_b64": base64.b64encode(public_pem).decode("ascii"),
+    })
+    encrypted_request, result_key = parse_issue_body(body)
+    assert base64.b64decode(encrypted_request) == b"opaque"
+    assert base64.b64decode(result_key) == public_pem
+
+
+def test_parse_issue_body_rejects_wrong_schema():
+    with pytest.raises(RequestError):
+        parse_issue_body('{"schema_version":"wrong"}')
+
+
+def test_encrypt_result_is_hybrid_encrypted_and_decryptable(request_keypair):
+    private_key, _, public_pem = request_keypair
+    public_key_b64 = base64.b64encode(public_pem).decode("ascii")
+    payload = {"schema_version": "test", "rows": [{"net_pnl": "-12.5"}]}
+    encrypted = encrypt_result(payload, public_key_b64)
+    envelope = json.loads(encrypted)
+    assert envelope["schema_version"] == ENVELOPE_SCHEMA_VERSION
+    wrapped_key = base64.b64decode(envelope["wrapped_key_b64"])
+    key = private_key.decrypt(
+        wrapped_key,
+        padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None),
+    )
+    plaintext = AESGCM(key).decrypt(
+        base64.b64decode(envelope["nonce_b64"]),
+        base64.b64decode(envelope["ciphertext_b64"]),
+        AAD,
+    )
+    assert json.loads(plaintext) == payload
+
+
+def test_json_value_normalizes_pg_types():
+    assert _json_value(Decimal("12.3400")) == "12.3400"
+    assert _json_value(date(2026, 12, 16)) == "2026-12-16"
+    assert _json_value(UUID("00000000-0000-0000-0000-000000000001")) == "00000000-0000-0000-0000-000000000001"
+
+
+def test_request_ciphertext_tampering_is_rejected(request_keypair):
+    _, private_pem, public_pem = request_keypair
+    encrypted = encrypt_request_for_public_key(_base_spec(), public_pem)
+    envelope = json.loads(base64.b64decode(encrypted))
+    envelope["ciphertext_b64"] = base64.b64encode(b"tampered").decode("ascii")
+    tampered = base64.b64encode(json.dumps(envelope).encode()).decode("ascii")
+    with pytest.raises(RequestError):
+        decrypt_request(tampered, private_pem)

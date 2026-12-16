@@ -6,14 +6,22 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/pro-infrastructure.yml'
+      - '.github/workflows/db-read.yml'
       - '.github/scripts/pro_infrastructure_probe.py'
       - '.github/scripts/test_probe.py'
+      - '.github/scripts/db_reader.py'
+      - '.github/scripts/test_db_reader.py'
+      - '.github/scripts/db_reader_request_public.pem'
   pull_request:
     branches: [main]
     paths:
       - '.github/workflows/pro-infrastructure.yml'
+      - '.github/workflows/db-read.yml'
       - '.github/scripts/pro_infrastructure_probe.py'
       - '.github/scripts/test_probe.py'
+      - '.github/scripts/db_reader.py'
+      - '.github/scripts/test_db_reader.py'
+      - '.github/scripts/db_reader_request_public.pem'
 
   # Manual trigger: connect to Pro PostgreSQL and collect snapshot
   workflow_dispatch:
@@ -39,11 +47,11 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install --quiet 'psycopg[binary]>=3.2' pytest
+          pip install --quiet 'psycopg[binary]>=3.2' 'cryptography>=43' pytest
 
-      - name: Run probe unit tests
+      - name: Run probe and database reader unit tests
         run: |
-          python -m pytest .github/scripts/test_probe.py -v
+          python -m pytest .github/scripts/test_probe.py .github/scripts/test_db_reader.py -v
 
   # Database probe: only run on manual trigger from protected branch
   probe:
