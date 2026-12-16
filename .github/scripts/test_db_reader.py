@@ -250,7 +250,8 @@ def test_read_sequence_privilege_details_reads_only_catalog_in_readonly_transact
         "owner": "warehouse_owner",
         "has_usage": True,
         "has_update": False,
-        "effective_grants": ["ci:USAGE"],
+        "grant_role": "ci",
+        "privilege": "USAGE",
     }]
 
     details = read_sequence_privilege_details(conn)
@@ -261,7 +262,8 @@ def test_read_sequence_privilege_details_reads_only_catalog_in_readonly_transact
         "owner": "warehouse_owner",
         "has_usage": True,
         "has_update": False,
-        "effective_grants": ["ci:USAGE"],
+        "grant_role": "ci",
+        "privilege": "USAGE",
     }]
     statements = [call.args[0] for call in conn.execute.call_args_list]
     assert statements[0] == "SET TRANSACTION READ ONLY"
