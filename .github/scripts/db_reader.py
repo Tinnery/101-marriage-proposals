@@ -114,11 +114,17 @@ def encrypt_request_for_public_key(request: dict[str, Any], public_key_pem: byte
 def assert_request_private_key_matches_repository(private_key_pem: str) -> None:
     """Fail with a safe diagnostic if the Environment private key is not paired with the repo public key."""
     try:
-        private_key = load_pem_private_key(private_key_pem.encode("utf-8"), password=None)
+        normalized_private_pem = private_key_pem.lstrip("\\ufeff").strip().replace("\\r\\n", "\\n")
+        private_key = load_pem_private_key(normalized_private_pem.encode("utf-8"), password=None)
+    except Exception as exc:
+        raise RequestError(
+            "DB_READER_REQUEST_PRIVATE_KEY is not a valid unencrypted PEM private key; preserve the complete PEM and real line breaks"
+        ) from exc
+    try:
         public_key_path = Path(__file__).with_name("db_reader_request_public.pem")
         configured_public_key = load_pem_public_key(public_key_path.read_bytes())
     except Exception as exc:
-        raise RequestError("configured request private key or repository public key is invalid") from exc
+        raise RequestError("repository request public key file is invalid") from exc
     if not isinstance(private_key, rsa.RSAPrivateKey) or not isinstance(configured_public_key, rsa.RSAPublicKey):
         raise RequestError("request key pair must use RSA")
     if private_key.key_size < 2048 or configured_public_key.key_size < 2048:
