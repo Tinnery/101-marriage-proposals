@@ -14,25 +14,33 @@
 
 | 文件 | 路径 |
 |------|------|
-| 探针脚本 | `.github/scripts/pro_infrastructure_probe.py` |
-| 测试套件 | `.github/scripts/test_probe.py` |
-| 工作流 | `.github/workflows/pro-infrastructure.yml` |
+| 基础设施探针 | `.github/scripts/pro_infrastructure_probe.py` |
+| 探针测试 | `.github/scripts/test_probe.py` |
+| 探针工作流 | `.github/workflows/pro-infrastructure.yml` |
+| 只读查询程序 | `.github/scripts/db_reader.py` |
+| 只读查询测试 | `.github/scripts/test_db_reader.py` |
+| 只读查询工作流 | `.github/workflows/db-read.yml` |
+| 请求加密公钥 | `.github/scripts/db_reader_request_public.pem` |
 
 测试执行：
 
 ```bash
-cd .github/scripts && python -m pytest test_probe.py -v
+cd .github/scripts && python -m pytest test_probe.py test_db_reader.py -v
 ```
 
 ## C. 数据库安全
 
 - PostgreSQL 凭据只能从 GitHub Secrets 注入，不得硬编码。
-- 不得在日志、终端输出、测试报告和提交中泄露凭据或连接信息。
-- 数据库访问必须保持只读（`SET TRANSACTION READ ONLY`）。
-- 禁止通过探针执行 DDL、DML 或任何写入操作。
+- 只读查询使用独立的最小权限数据库账号；不得复用权限未核实的高权限账号。
+- 不得在日志、终端输出、测试报告和提交中泄露凭据、连接信息或业务记录。
+- 数据库访问必须设置连接级只读，并在每个事务执行 `SET TRANSACTION READ ONLY`。
+- 禁止探针和只读查询程序执行 DDL、DML、任意 SQL 或任何写入操作。
+- Public 仓库的查询请求必须加密；查询结果必须使用单次请求接收方公钥加密后才能上传 Artifact。
+- 不得将明文查询结果写入日志、Artifact、Issue、PR 或仓库文件。
+- 查询必须限定授权 Schema、已验证字段、最大行数、最大输出大小和 statement timeout。
 
 ## D. 验证原则
 
-- 修改探针代码后必须运行测试。
+- 修改探针或只读查询程序后必须运行对应测试。
 - 测试报告必须区分实际通过、跳过和真实数据库集成验证。
 - 不得将空实现或占位测试描述为已完成的集成测试。
