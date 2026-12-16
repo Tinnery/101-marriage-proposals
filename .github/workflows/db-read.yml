@@ -62,7 +62,7 @@ jobs:
           pip install --quiet 'psycopg[binary]>=3.2' 'cryptography>=43'
       - name: Execute encrypted read-only query
         env:
-          DB_READER_PROPOSAL: ${{ secrets.DB_READER_PROPOSAL }}
+          PROPOSAL: ${{ secrets.PROPOSAL }}
           DB_READER_REQUEST_PRIVATE_KEY: ${{ secrets.DB_READER_REQUEST_PRIVATE_KEY }}
         run: python .github/scripts/db_reader.py
       - name: Upload encrypted result only

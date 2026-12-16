@@ -258,6 +258,107 @@ def _build_select(spec: dict[str, Any], available_columns: set[str], primary_key
     return query, params
 
 
+READONLY_ROLE_FACTS_SQL = """\
+SELECT
+    r.rolsuper AS is_superuser,
+    r.rolcreatedb AS can_create_database,
+    r.rolcreaterole AS can_create_role,
+    r.rolreplication AS can_replicate,
+    r.rolbypassrls AS can_bypass_rls,
+    d.datdba = r.oid AS owns_database,
+    has_database_privilege(r.oid, d.oid, 'CREATE') AS can_create_in_database,
+    has_database_privilege(r.oid, d.oid, 'TEMP') AS can_create_temp_objects,
+    EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_namespace n
+        WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+          AND n.nspname NOT LIKE 'pg_toast%'
+          AND n.nspname NOT LIKE 'pg_temp_%'
+          AND (
+              n.nspowner = r.oid
+              OR pg_catalog.has_schema_privilege(r.oid, n.oid, 'CREATE')
+          )
+    ) AS can_create_schema_objects,
+    EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+          AND n.nspname NOT LIKE 'pg_toast%'
+          AND n.nspname NOT LIKE 'pg_temp_%'
+          AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+          AND (
+              c.relowner = r.oid
+              OR pg_catalog.has_table_privilege(r.oid, c.oid, 'INSERT')
+              OR pg_catalog.has_table_privilege(r.oid, c.oid, 'UPDATE')
+              OR pg_catalog.has_table_privilege(r.oid, c.oid, 'DELETE')
+              OR pg_catalog.has_table_privilege(r.oid, c.oid, 'TRUNCATE')
+              OR pg_catalog.has_table_privilege(r.oid, c.oid, 'REFERENCES')
+              OR pg_catalog.has_table_privilege(r.oid, c.oid, 'TRIGGER')
+          )
+    ) AS can_write_table_data,
+    EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+          AND n.nspname NOT LIKE 'pg_toast%'
+          AND n.nspname NOT LIKE 'pg_temp_%'
+          AND c.relkind = 'S'
+          AND (
+              c.relowner = r.oid
+              OR pg_catalog.has_sequence_privilege(r.oid, c.oid, 'USAGE')
+              OR pg_catalog.has_sequence_privilege(r.oid, c.oid, 'UPDATE')
+          )
+    ) AS can_write_sequence_data,
+    EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_roles w
+        WHERE w.rolname IN ('pg_write_all_data', 'pg_execute_server_program', 'pg_write_server_files')
+          AND pg_catalog.pg_has_role(r.oid, w.oid, 'MEMBER')
+    ) AS member_of_privileged_write_role
+FROM pg_catalog.pg_roles r
+JOIN pg_catalog.pg_database d ON d.datname = current_database()
+WHERE r.rolname = current_user
+"""
+
+
+FORBIDDEN_READER_ROLE_FLAGS = (
+    "is_superuser",
+    "can_create_database",
+    "can_create_role",
+    "can_replicate",
+    "can_bypass_rls",
+    "owns_database",
+    "can_create_in_database",
+    "can_create_temp_objects",
+    "can_create_schema_objects",
+    "can_write_table_data",
+    "can_write_sequence_data",
+    "member_of_privileged_write_role",
+)
+
+
+def validate_readonly_role_facts(facts: dict[str, Any] | None) -> None:
+    """Fail closed unless the configured PROPOSAL login is a read-only role."""
+    if not facts:
+        raise RequestError("could not verify database role privileges")
+    elevated = [name for name in FORBIDDEN_READER_ROLE_FLAGS if bool(facts.get(name))]
+    if elevated:
+        raise RequestError(
+            "configured PROPOSAL database role is not least-privilege read-only"
+        )
+
+
+def assert_readonly_role(conn) -> None:
+    """Check that the configured login has no database write or privilege grants."""
+    with conn.transaction():
+        conn.execute("SET TRANSACTION READ ONLY")
+        conn.execute("SET LOCAL statement_timeout = '10s'")
+        facts = conn.execute(READONLY_ROLE_FACTS_SQL).fetchone()
+    validate_readonly_role_facts(dict(facts) if facts else None)
+
+
 def _relation_metadata(conn, schema: str, table: str):
     relation = conn.execute(
         """SELECT c.oid, c.relkind
@@ -406,9 +507,9 @@ def run() -> int:
             raise RequestError("database read request key secret is not configured")
         spec = decrypt_request(encrypted_request, request_private_key)
 
-        raw_config = os.environ.get("DB_READER_PROPOSAL", "")
+        raw_config = os.environ.get("PROPOSAL", "")
         if not raw_config:
-            raise RequestError("read-only database connection secret is not configured")
+            raise RequestError("existing PROPOSAL database connection secret is not configured")
         config = parse_infra_config(raw_config)
 
         with tempfile.TemporaryDirectory(prefix="101-db-reader-") as temp_dir:

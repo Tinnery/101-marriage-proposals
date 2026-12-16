@@ -201,3 +201,53 @@ def test_request_ciphertext_tampering_is_rejected(request_keypair):
     tampered = base64.b64encode(json.dumps(envelope).encode()).decode("ascii")
     with pytest.raises(RequestError):
         decrypt_request(tampered, private_pem)
+
+
+def _readonly_role_facts():
+    return {
+        "is_superuser": False,
+        "can_create_database": False,
+        "can_create_role": False,
+        "can_replicate": False,
+        "can_bypass_rls": False,
+        "owns_database": False,
+        "can_create_in_database": False,
+        "can_create_temp_objects": False,
+        "can_create_schema_objects": False,
+        "can_write_table_data": False,
+        "can_write_sequence_data": False,
+        "member_of_privileged_write_role": False,
+    }
+
+
+def test_readonly_role_accepts_least_privilege_role():
+    validate_readonly_role_facts(_readonly_role_facts())
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [
+        "is_superuser",
+        "can_create_database",
+        "can_create_role",
+        "can_replicate",
+        "can_bypass_rls",
+        "owns_database",
+        "can_create_in_database",
+        "can_create_temp_objects",
+        "can_create_schema_objects",
+        "can_write_table_data",
+        "can_write_sequence_data",
+        "member_of_privileged_write_role",
+    ],
+)
+def test_readonly_role_rejects_elevated_privileges(flag):
+    facts = _readonly_role_facts()
+    facts[flag] = True
+    with pytest.raises(RequestError):
+        validate_readonly_role_facts(facts)
+
+
+def test_readonly_role_rejects_missing_catalog_facts():
+    with pytest.raises(RequestError):
+        validate_readonly_role_facts(None)
