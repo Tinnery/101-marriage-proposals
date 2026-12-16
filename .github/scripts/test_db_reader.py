@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 from datetime import date
 from decimal import Decimal
 from uuid import UUID
@@ -279,6 +280,89 @@ def test_read_table_includes_schema_details_only_when_explicit(monkeypatch):
     result_without_details = read_table(conn, request_without_details)
     assert "schema_details" not in result_without_details
     assert calls == [True]
+
+
+def test_authorized_schema_details_against_disposable_postgresql():
+    """Exercise the catalog SQL against the disposable PG service used by Matrix CI."""
+    dsn = os.environ.get("DB_READER_TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("DB_READER_TEST_DATABASE_URL is not configured")
+
+    import psycopg
+    from psycopg.rows import dict_row
+
+    with psycopg.connect(dsn, autocommit=True, row_factory=dict_row) as conn:
+        # This test is wired only to the workflow's disposable PostgreSQL service.
+        conn.execute("DROP SCHEMA IF EXISTS strategy_lab CASCADE")
+        conn.execute("CREATE SCHEMA strategy_lab")
+        try:
+            conn.execute(
+                "CREATE TABLE strategy_lab.reader_metadata_parent "
+                "(id integer PRIMARY KEY)"
+            )
+            conn.execute(
+                "CREATE TABLE strategy_lab.reader_metadata_child ("
+                "id integer PRIMARY KEY, "
+                "parent_id integer NOT NULL REFERENCES strategy_lab.reader_metadata_parent(id), "
+                "score integer NOT NULL CHECK (score >= 0), "
+                "payload text)"
+            )
+            conn.execute(
+                "CREATE INDEX reader_metadata_child_payload_idx "
+                "ON strategy_lab.reader_metadata_child(payload)"
+            )
+            conn.execute(
+                "COMMENT ON TABLE strategy_lab.reader_metadata_child "
+                "IS 'disposable catalog metadata test'"
+            )
+            conn.execute(
+                "CREATE FUNCTION strategy_lab.reader_metadata_trigger_fn() "
+                "RETURNS trigger LANGUAGE plpgsql AS "
+                "$fn$ BEGIN RETURN NEW; END $fn$"
+            )
+            conn.execute(
+                "CREATE TRIGGER reader_metadata_test_trigger "
+                "BEFORE INSERT ON strategy_lab.reader_metadata_child "
+                "FOR EACH ROW EXECUTE FUNCTION strategy_lab.reader_metadata_trigger_fn()"
+            )
+
+            with conn.transaction():
+                conn.execute("SET TRANSACTION READ ONLY")
+                details = _authorized_schema_details(conn)
+
+            child = next(
+                row for row in details["tables"]
+                if row["schema_name"] == "strategy_lab"
+                and row["table_name"] == "reader_metadata_child"
+            )
+            child_constraints = [
+                row for row in details["constraints"]
+                if row["schema_name"] == "strategy_lab"
+                and row["table_name"] == "reader_metadata_child"
+            ]
+            child_indexes = [
+                row for row in details["indexes"]
+                if row["schema_name"] == "strategy_lab"
+                and row["table_name"] == "reader_metadata_child"
+            ]
+            child_triggers = [
+                row for row in details["triggers"]
+                if row["schema_name"] == "strategy_lab"
+                and row["table_name"] == "reader_metadata_child"
+            ]
+
+            assert child["relation_kind"] == "table"
+            assert child["main_relation_bytes"] > 0
+            assert child["total_relation_bytes"] >= child["main_relation_bytes"]
+            assert child["comment"] == "disposable catalog metadata test"
+            assert {row["constraint_type"] for row in child_constraints} >= {
+                "primary_key", "foreign_key", "check"
+            }
+            assert any(row["referenced_table"] == "reader_metadata_parent" for row in child_constraints)
+            assert any(row["index_name"] == "reader_metadata_child_payload_idx" for row in child_indexes)
+            assert any(row["trigger_name"] == "reader_metadata_test_trigger" for row in child_triggers)
+        finally:
+            conn.execute("DROP SCHEMA IF EXISTS strategy_lab CASCADE")
 
 
 def test_database_identity_queries_current_schema():
