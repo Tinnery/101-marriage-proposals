@@ -524,6 +524,8 @@ def run() -> int:
                     options="-c default_transaction_read_only=on",
                 )
                 try:
+                    # Check actual database-role privileges before reading any business relation.
+                    assert_readonly_role(conn)
                     result = read_table(conn, spec)
                 finally:
                     conn.close()
