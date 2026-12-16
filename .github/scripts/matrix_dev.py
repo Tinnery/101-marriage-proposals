@@ -36,7 +36,7 @@ def parse_request(body: str) -> dict:
         raise RequestError("issue body must be valid JSON") from exc
     if not isinstance(data, dict) or set(data) != {"schema_version", "profile", "source_lock"}:
         raise RequestError("request must contain exactly schema_version, profile, source_lock")
-    if data["schema_version"] != SCHEMA or data["profile"] not in PROFILES:
+    if data["schema_version"] != SCHEMA or not isinstance(data["profile"], str) or data["profile"] not in PROFILES:
         raise RequestError("unsupported schema version or test profile")
     lock = data["source_lock"]
     if not isinstance(lock, dict) or set(lock) != set(REPOS):
@@ -144,7 +144,13 @@ def checkout(request: dict) -> int:
         "private_source_artifact_uploaded": False,
     }
     (root / "source-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    print("All seven repositories checked out at their exact pinned commits.")
+    print("Pinned Matrix source revisions:")
+    for item in manifest_repos:
+        print(
+            "- " + item["repository"] + " @ " + item["commit"]
+            + " (tracked_files=" + str(item["tracked_file_count"])
+            + ", fixture_paths=" + str(item["fixture_path_count"]) + ")"
+        )
     print("Credentials were not persisted; no private source artifact was uploaded.")
     return 0
 
