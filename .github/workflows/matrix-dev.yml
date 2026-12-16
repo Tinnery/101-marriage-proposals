@@ -143,7 +143,7 @@ jobs:
         env:
           INGEST_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5433/ingestion_test?sslmode=disable
           INGEST_REQUIRE_DB_TESTS: '1'
-        run: go test ./... -count=1
+        run: go test -p 1 ./... -count=1
 
       - name: Unit tests — Warehouse
         id: warehouse
