@@ -402,7 +402,18 @@ def assert_readonly_role(conn) -> None:
         conn.execute("SET TRANSACTION READ ONLY")
         conn.execute("SET LOCAL statement_timeout = '10s'")
         facts = conn.execute(READONLY_ROLE_FACTS_SQL).fetchone()
-    validate_readonly_role_facts(dict(facts) if facts else None)
+    role_facts = dict(facts) if facts else None
+    validate_readonly_role_facts(role_facts)
+    audit_flags = [
+        name for name in AUDIT_ONLY_READER_ROLE_FLAGS
+        if role_facts and bool(role_facts.get(name))
+    ]
+    if audit_flags:
+        # Permission-category identifiers only; never expose sequence names or ACL details.
+        print(
+            "DB_READ_ROLE_AUDIT: non_blocking_flags="
+            f"{','.join(audit_flags)} (accepted for enforced READ ONLY SELECT route)"
+        )
 
 
 def _relation_metadata(conn, schema: str, table: str):
