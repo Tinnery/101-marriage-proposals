@@ -21,6 +21,7 @@ from db_reader import (
     assert_request_private_key_matches_repository,
     load_request_private_key,
     _build_select,
+    _authorized_schema_details,
     _json_value,
     decrypt_request,
     encrypt_request_for_public_key,
@@ -60,6 +61,7 @@ def _base_spec(include_schema_inventory: bool = False):
         "limit": 100,
         "offset": 0,
         "include_schema_inventory": include_schema_inventory,
+        "include_schema_details": False,
     }
 
 
@@ -73,6 +75,8 @@ def test_validate_query_spec_normalizes_defaults():
     assert spec["offset"] == 0
     assert spec["filters"] == []
     assert spec["order_by"] == []
+    assert spec["include_schema_inventory"] is False
+    assert spec["include_schema_details"] is False
 
 
 
@@ -84,6 +88,20 @@ def test_validate_query_spec_inventory_opt_in_is_explicit():
 def test_validate_query_spec_rejects_non_boolean_inventory_flag():
     request = _base_spec()
     request["include_schema_inventory"] = "true"
+    with pytest.raises(RequestError, match="must be a boolean"):
+        validate_query_spec(request)
+
+
+
+def test_validate_query_spec_details_opt_in_is_explicit():
+    request = _base_spec()
+    request["include_schema_details"] = True
+    assert validate_query_spec(request)["include_schema_details"] is True
+
+
+def test_validate_query_spec_rejects_non_boolean_details_flag():
+    request = _base_spec()
+    request["include_schema_details"] = "true"
     with pytest.raises(RequestError, match="must be a boolean"):
         validate_query_spec(request)
 
@@ -132,6 +150,135 @@ def test_read_table_includes_database_identity_and_authorized_schema_inventory(m
     assert result["schema_inventory"] == inventory
 
 
+
+
+def test_authorized_schema_details_projects_only_bounded_catalog_metadata():
+    from db_reader import AUTHORIZED_SCHEMA_INVENTORY
+
+    conn = MagicMock()
+    table_rows = [{
+        "schema_name": "strategy_lab",
+        "table_name": "run_package_bak_fixture_20261129",
+        "relation_kind": "table",
+        "estimated_row_count": 12,
+        "main_relation_bytes": 8192,
+        "total_relation_bytes": 16384,
+        "comment": None,
+    }]
+    constraint_rows = [{
+        "schema_name": "strategy_lab",
+        "table_name": "run_order",
+        "constraint_name": "fk_run_order_run",
+        "constraint_type": "foreign_key",
+        "definition": "FOREIGN KEY (run_id) REFERENCES strategy_lab.experiment_run(run_id)",
+        "referenced_schema": "strategy_lab",
+        "referenced_table": "experiment_run",
+        "is_deferrable": False,
+        "initially_deferred": False,
+    }]
+    index_rows = [{
+        "schema_name": "strategy_lab",
+        "table_name": "run_order",
+        "index_name": "run_order_pkey",
+        "is_primary": True,
+        "is_unique": True,
+        "is_valid": True,
+        "definition": "CREATE UNIQUE INDEX run_order_pkey ON strategy_lab.run_order USING btree (order_id)",
+    }]
+    trigger_rows = [{
+        "schema_name": "strategy_lab",
+        "table_name": "universe_dataset",
+        "trigger_name": "no_silent_overwrite",
+        "enabled_state": "O",
+        "definition": "CREATE TRIGGER no_silent_overwrite BEFORE UPDATE ON strategy_lab.universe_dataset FOR EACH ROW EXECUTE FUNCTION strategy_lab.reject_universe_mutation()",
+    }]
+    for rows in (table_rows, constraint_rows, index_rows, trigger_rows):
+        cursor = MagicMock()
+        cursor.fetchall.return_value = rows
+        conn.execute.side_effect = list(conn.execute.side_effect or []) + [cursor]
+
+    details = _authorized_schema_details(conn)
+
+    assert details["schemas"] == list(AUTHORIZED_SCHEMA_INVENTORY)
+    assert details["table_count"] == 1
+    assert details["constraint_count"] == 1
+    assert details["index_count"] == 1
+    assert details["trigger_count"] == 1
+    assert details["tables"][0]["estimated_row_count"] == 12
+    assert details["constraints"][0]["referenced_table"] == "experiment_run"
+    assert details["indexes"][0]["is_primary"] is True
+    assert details["triggers"][0]["trigger_name"] == "no_silent_overwrite"
+    assert "not an exact COUNT(*)" in details["estimated_row_count_note"]
+
+    assert len(conn.execute.call_args_list) == 4
+    for call_item in conn.execute.call_args_list:
+        assert call_item.args[1][0] == list(AUTHORIZED_SCHEMA_INVENTORY)
+        assert "pg_catalog" in call_item.args[0]
+
+
+def test_authorized_schema_details_enforces_metadata_limits():
+    conn = MagicMock()
+    oversized = [MagicMock()] * 301
+    cursor = MagicMock()
+    cursor.fetchall.return_value = oversized
+    conn.execute.return_value = cursor
+
+    with pytest.raises(RequestError, match="table metadata exceeds its limit"):
+        _authorized_schema_details(conn)
+
+
+def test_read_table_includes_schema_details_only_when_explicit(monkeypatch):
+    import db_reader
+
+    conn = MagicMock()
+    conn.execute.return_value.fetchall.return_value = []
+    monkeypatch.setattr(
+        db_reader,
+        "_database_identity",
+        lambda _conn: {"database_name": "nooshare_dev", "database_user": "ci"},
+    )
+    monkeypatch.setattr(
+        db_reader,
+        "_relation_metadata",
+        lambda *_args: ({"listing_id"}, ["listing_id"]),
+    )
+    details = {
+        "schemas": ["market", "strategy_lab", "backtest", "tong"],
+        "table_count": 1,
+        "constraint_count": 0,
+        "index_count": 1,
+        "trigger_count": 0,
+        "estimated_row_count_note": "approximate",
+        "tables": [{"schema_name": "strategy_lab", "table_name": "x"}],
+        "constraints": [],
+        "indexes": [],
+        "triggers": [],
+    }
+    calls = []
+    def load_details(_conn):
+        calls.append(True)
+        return details
+    monkeypatch.setattr(db_reader, "_authorized_schema_details", load_details)
+
+    request = validate_query_spec({
+        "schema": "market",
+        "table": "listing",
+        "columns": ["listing_id"],
+        "include_schema_details": True,
+    })
+    result = read_table(conn, request)
+
+    assert result["schema_details"] == details
+    assert calls == [True]
+
+    request_without_details = validate_query_spec({
+        "schema": "market",
+        "table": "listing",
+        "columns": ["listing_id"],
+    })
+    result_without_details = read_table(conn, request_without_details)
+    assert "schema_details" not in result_without_details
+    assert calls == [True]
 
 
 def test_database_identity_queries_current_schema():
