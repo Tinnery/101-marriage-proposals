@@ -7,6 +7,7 @@ from decimal import Decimal
 from uuid import UUID
 
 import pytest
+from unittest.mock import MagicMock
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -16,6 +17,7 @@ from db_reader import (
     ENVELOPE_SCHEMA_VERSION,
     REQUEST_SCHEMA_VERSION,
     RequestError,
+    assert_readonly_role,
     _build_select,
     _json_value,
     decrypt_request,
@@ -223,6 +225,28 @@ def _readonly_role_facts():
 
 def test_readonly_role_accepts_least_privilege_role():
     validate_readonly_role_facts(_readonly_role_facts())
+
+
+def test_assert_readonly_role_queries_catalog_in_readonly_transaction():
+    conn = MagicMock()
+    conn.execute.return_value.fetchone.return_value = _readonly_role_facts()
+
+    assert_readonly_role(conn)
+
+    statements = [call.args[0] for call in conn.execute.call_args_list]
+    assert statements[0] == "SET TRANSACTION READ ONLY"
+    assert statements[1] == "SET LOCAL statement_timeout = '10s'"
+    assert "pg_catalog.pg_roles" in statements[2]
+
+
+def test_assert_readonly_role_rejects_write_capable_database_role():
+    facts = _readonly_role_facts()
+    facts["can_write_table_data"] = True
+    conn = MagicMock()
+    conn.execute.return_value.fetchone.return_value = facts
+
+    with pytest.raises(RequestError):
+        assert_readonly_role(conn)
 
 
 @pytest.mark.parametrize(
