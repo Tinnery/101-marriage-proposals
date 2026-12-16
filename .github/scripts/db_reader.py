@@ -367,33 +367,22 @@ SELECT
     pg_catalog.pg_get_userbyid(c.relowner) AS owner,
     pg_catalog.has_sequence_privilege(r.oid, c.oid, 'USAGE') AS has_usage,
     pg_catalog.has_sequence_privilege(r.oid, c.oid, 'UPDATE') AS has_update,
-    COALESCE(
-        array_agg(
-            DISTINCT (
-                CASE WHEN acl.grantee = 0 THEN 'PUBLIC'
-                     ELSE COALESCE(grantee_role.rolname, 'unknown_role')
-                END || ':' || acl.privilege_type
-            )
-            ORDER BY (
-                CASE WHEN acl.grantee = 0 THEN 'PUBLIC'
-                     ELSE COALESCE(grantee_role.rolname, 'unknown_role')
-                END || ':' || acl.privilege_type
-            )
-        ) FILTER (
-            WHERE acl.privilege_type IN ('USAGE', 'UPDATE')
-              AND CASE
-                    WHEN acl.grantee = 0 THEN TRUE
-                    ELSE pg_catalog.pg_has_role(r.oid, acl.grantee, 'USAGE')
-                  END
-        ),
-        ARRAY[]::text[]
-    ) AS effective_grants
+    CASE
+        WHEN acl.grantee = 0 THEN 'PUBLIC'
+        ELSE COALESCE(grantee_role.rolname, 'unknown_role')
+    END AS grant_role,
+    acl.privilege_type AS privilege
 FROM pg_catalog.pg_roles r
 JOIN pg_catalog.pg_class c ON c.relkind = 'S'
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 LEFT JOIN LATERAL pg_catalog.aclexplode(
     COALESCE(c.relacl, pg_catalog.acldefault('S', c.relowner))
-) acl ON TRUE
+) AS acl
+    ON acl.privilege_type IN ('USAGE', 'UPDATE')
+   AND CASE
+         WHEN acl.grantee = 0 THEN TRUE
+         ELSE pg_catalog.pg_has_role(r.oid, acl.grantee, 'USAGE')
+       END
 LEFT JOIN pg_catalog.pg_roles grantee_role ON grantee_role.oid = acl.grantee
 WHERE r.rolname = current_user
   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
@@ -404,9 +393,8 @@ WHERE r.rolname = current_user
       OR pg_catalog.has_sequence_privilege(r.oid, c.oid, 'USAGE')
       OR pg_catalog.has_sequence_privilege(r.oid, c.oid, 'UPDATE')
   )
-GROUP BY n.nspname, c.relname, c.relowner, r.oid, c.oid
-ORDER BY n.nspname, c.relname
-LIMIT 100
+ORDER BY n.nspname, c.relname, acl.privilege_type, grant_role
+LIMIT 500
 """
 
 
@@ -423,11 +411,11 @@ def read_sequence_privilege_details(conn) -> list[dict[str, Any]]:
             "owner": row["owner"],
             "has_usage": bool(row["has_usage"]),
             "has_update": bool(row["has_update"]),
-            "effective_grants": list(row["effective_grants"] or []),
+            "grant_role": row["grant_role"],
+            "privilege": row["privilege"],
         }
         for row in rows
     ]
-
 
 FORBIDDEN_READER_ROLE_FLAGS = (
     "is_superuser",
