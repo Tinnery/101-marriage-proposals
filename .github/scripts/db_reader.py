@@ -368,32 +368,32 @@ SELECT
     pg_catalog.has_sequence_privilege(r.oid, c.oid, 'USAGE') AS has_usage,
     pg_catalog.has_sequence_privilege(r.oid, c.oid, 'UPDATE') AS has_update,
     CASE
-        WHEN acl.grantee = 0 THEN 'PUBLIC'
+        WHEN grants.grantee = 0 THEN 'PUBLIC'
         ELSE COALESCE(grantee_role.rolname, 'unknown_role')
     END AS grant_role,
-    acl.privilege_type AS privilege
+    grants.privilege_type AS privilege
 FROM pg_catalog.pg_roles r
 JOIN pg_catalog.pg_class c ON c.relkind = 'S'
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-LEFT JOIN LATERAL pg_catalog.aclexplode(
+CROSS JOIN LATERAL pg_catalog.aclexplode(
     COALESCE(c.relacl, pg_catalog.acldefault('S', c.relowner))
-) AS acl
-    ON acl.privilege_type IN ('USAGE', 'UPDATE')
-   AND CASE
-         WHEN acl.grantee = 0 THEN TRUE
-         ELSE pg_catalog.pg_has_role(r.oid, acl.grantee, 'USAGE')
-       END
-LEFT JOIN pg_catalog.pg_roles grantee_role ON grantee_role.oid = acl.grantee
+) AS grants(grantor, grantee, privilege_type, is_grantable)
+LEFT JOIN pg_catalog.pg_roles grantee_role ON grantee_role.oid = grants.grantee
 WHERE r.rolname = current_user
   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
   AND n.nspname NOT LIKE 'pg_toast%'
   AND n.nspname NOT LIKE 'pg_temp_%'
+  AND grants.privilege_type IN ('USAGE', 'UPDATE')
+  AND (
+      grants.grantee = 0
+      OR pg_catalog.pg_has_role(r.oid, grants.grantee, 'USAGE')
+  )
   AND (
       c.relowner = r.oid
       OR pg_catalog.has_sequence_privilege(r.oid, c.oid, 'USAGE')
       OR pg_catalog.has_sequence_privilege(r.oid, c.oid, 'UPDATE')
   )
-ORDER BY n.nspname, c.relname, acl.privilege_type, grant_role
+ORDER BY n.nspname, c.relname, grants.privilege_type, grant_role
 LIMIT 500
 """
 
