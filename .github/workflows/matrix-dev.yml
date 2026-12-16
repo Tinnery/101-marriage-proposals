@@ -228,7 +228,8 @@ jobs:
           python -m pytest tests/ -v --ignore=tests/integration
 
       - name: Install cross-repo integration dependencies
-        if: ${{ steps.request.outputs.profile == 'quant-db-integration' || steps.request.outputs.profile == 'full' }}
+        id: cross_repo_install
+        if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'quant-db-integration' || steps.request.outputs.profile == 'full') }}
         working-directory: ${{ runner.temp }}/matrix-dev/repos/nooshare-strategy
         run: |
           python -m pip install --upgrade pip
@@ -239,7 +240,7 @@ jobs:
 
       - name: Cross-repo PostgreSQL integration — Strategy / Backtest / Warehouse / Indicators
         id: cross_repo_db
-        if: ${{ steps.request.outputs.profile == 'quant-db-integration' || steps.request.outputs.profile == 'full' }}
+        if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && steps.cross_repo_install.outcome == 'success' && (steps.request.outputs.profile == 'quant-db-integration' || steps.request.outputs.profile == 'full') }}
         working-directory: ${{ runner.temp }}/matrix-dev/repos/nooshare-strategy
         env:
           PGHOST: 127.0.0.1
