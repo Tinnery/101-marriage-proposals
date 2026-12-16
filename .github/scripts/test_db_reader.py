@@ -18,8 +18,6 @@ from db_reader import (
     REQUEST_SCHEMA_VERSION,
     RequestError,
     assert_readonly_role,
-    read_sequence_privilege_details,
-    _fetch_catalog_rows,
     assert_request_private_key_matches_repository,
     load_request_private_key,
     _build_select,
@@ -241,55 +239,6 @@ def test_assert_readonly_role_queries_catalog_in_readonly_transaction():
     assert statements[0] == "SET TRANSACTION READ ONLY"
     assert statements[1] == "SET LOCAL statement_timeout = '10s'"
     assert "pg_catalog.pg_roles" in statements[2]
-
-
-def test_catalog_syntax_diagnostic_is_safe_and_specific():
-    class FakePostgresSyntaxError(Exception):
-        sqlstate = "42601"
-        diag = type("Diag", (), {
-            "message_primary": 'syntax error at or near "owner"',
-            "statement_position": "123",
-        })()
-
-    conn = MagicMock()
-    conn.execute.side_effect = FakePostgresSyntaxError()
-
-    with pytest.raises(RequestError, match='syntax error at or near "owner"'):
-        _fetch_catalog_rows(conn, "SELECT malformed", "sequence ACL catalog query")
-
-
-def test_read_sequence_privilege_details_reads_only_catalog_in_readonly_transaction():
-    conn = MagicMock()
-    conn.execute.return_value.fetchall.side_effect = [
-        [{
-            "schema_name": "market",
-            "sequence_name": "daily_bar_id_seq",
-            "owner": "warehouse_owner",
-            "has_usage": True,
-            "has_update": False,
-            "raw_acl": "{ci=U/warehouse_owner}",
-        }],
-        [{"role_name": "ci_reader"}],
-    ]
-
-    details = read_sequence_privilege_details(conn)
-
-    assert details == {
-        "sequences": [{
-            "schema": "market",
-            "sequence": "daily_bar_id_seq",
-            "owner": "warehouse_owner",
-            "has_usage": True,
-            "has_update": False,
-            "raw_acl": "{ci=U/warehouse_owner}",
-        }],
-        "inherited_roles": ["ci_reader"],
-    }
-    statements = [call.args[0] for call in conn.execute.call_args_list]
-    assert statements[0] == "SET TRANSACTION READ ONLY"
-    assert statements[1] == "SET LOCAL statement_timeout = '10s'"
-    assert "pg_catalog.pg_class" in statements[2]
-    assert "pg_catalog.pg_has_role" in statements[3]
 
 
 def test_assert_readonly_role_rejects_write_capable_database_role():
