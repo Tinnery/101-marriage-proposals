@@ -80,6 +80,22 @@ def git(repo_dir: Path, args: list[str], env: dict | None = None) -> str:
     return result.stdout.strip()
 
 
+def write_source_manifest(root: Path, manifest: dict, output_path: str | None = None) -> None:
+    """Persist the manifest and optionally publish it as a step output.
+
+    The GitHub step output survives later test steps that may clean temporary
+    directories, so the final job summary does not depend on runner-temp files.
+    """
+    payload = json.dumps(manifest, indent=2) + "\n"
+    (root / "source-manifest.json").write_text(payload, encoding="utf-8")
+    if output_path:
+        encoded = base64.b64encode(
+            json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).decode("ascii")
+        with open(output_path, "a", encoding="utf-8") as handle:
+            handle.write("source_manifest_b64=" + encoded + "\n")
+
+
 def checkout(request: dict) -> int:
     token = os.environ.get("MATRIX_REPO_READ_TOKEN", "")
     if not token:
@@ -143,7 +159,7 @@ def checkout(request: dict) -> int:
         "source_export_used": False,
         "private_source_artifact_uploaded": False,
     }
-    (root / "source-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    write_source_manifest(root, manifest, os.environ.get("GITHUB_OUTPUT"))
     print("Pinned Matrix source revisions:")
     for item in manifest_repos:
         print(
