@@ -360,7 +360,7 @@ WHERE r.rolname = current_user
 """
 
 
-SEQUENCE_PRIVILEGE_DETAILS_SQL = """\\
+SEQUENCE_PRIVILEGE_DETAILS_SQL = """
 SELECT
     n.nspname AS schema_name,
     c.relname AS sequence_name,
