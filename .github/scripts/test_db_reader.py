@@ -7,6 +7,7 @@ from decimal import Decimal
 from uuid import UUID
 
 import pytest
+from unittest.mock import MagicMock
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -16,6 +17,7 @@ from db_reader import (
     ENVELOPE_SCHEMA_VERSION,
     REQUEST_SCHEMA_VERSION,
     RequestError,
+    assert_readonly_role,
     _build_select,
     _json_value,
     decrypt_request,
@@ -23,6 +25,7 @@ from db_reader import (
     encrypt_result,
     parse_issue_body,
     validate_query_spec,
+    validate_readonly_role_facts,
 )
 
 
@@ -201,3 +204,75 @@ def test_request_ciphertext_tampering_is_rejected(request_keypair):
     tampered = base64.b64encode(json.dumps(envelope).encode()).decode("ascii")
     with pytest.raises(RequestError):
         decrypt_request(tampered, private_pem)
+
+
+def _readonly_role_facts():
+    return {
+        "is_superuser": False,
+        "can_create_database": False,
+        "can_create_role": False,
+        "can_replicate": False,
+        "can_bypass_rls": False,
+        "owns_database": False,
+        "can_create_in_database": False,
+        "can_create_temp_objects": False,
+        "can_create_schema_objects": False,
+        "can_write_table_data": False,
+        "can_write_sequence_data": False,
+        "member_of_privileged_write_role": False,
+    }
+
+
+def test_readonly_role_accepts_least_privilege_role():
+    validate_readonly_role_facts(_readonly_role_facts())
+
+
+def test_assert_readonly_role_queries_catalog_in_readonly_transaction():
+    conn = MagicMock()
+    conn.execute.return_value.fetchone.return_value = _readonly_role_facts()
+
+    assert_readonly_role(conn)
+
+    statements = [call.args[0] for call in conn.execute.call_args_list]
+    assert statements[0] == "SET TRANSACTION READ ONLY"
+    assert statements[1] == "SET LOCAL statement_timeout = '10s'"
+    assert "pg_catalog.pg_roles" in statements[2]
+
+
+def test_assert_readonly_role_rejects_write_capable_database_role():
+    facts = _readonly_role_facts()
+    facts["can_write_table_data"] = True
+    conn = MagicMock()
+    conn.execute.return_value.fetchone.return_value = facts
+
+    with pytest.raises(RequestError):
+        assert_readonly_role(conn)
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [
+        "is_superuser",
+        "can_create_database",
+        "can_create_role",
+        "can_replicate",
+        "can_bypass_rls",
+        "owns_database",
+        "can_create_in_database",
+        "can_create_temp_objects",
+        "can_create_schema_objects",
+        "can_write_table_data",
+        "can_write_sequence_data",
+        "member_of_privileged_write_role",
+    ],
+)
+def test_readonly_role_rejects_elevated_privileges(flag):
+    facts = _readonly_role_facts()
+    facts[flag] = True
+    with pytest.raises(RequestError):
+        validate_readonly_role_facts(facts)
+
+
+def test_readonly_role_rejects_missing_catalog_facts():
+    with pytest.raises(RequestError):
+        validate_readonly_role_facts(None)

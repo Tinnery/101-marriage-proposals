@@ -30,8 +30,8 @@ cd .github/scripts && python -m pytest test_probe.py test_db_reader.py -v
 
 ## C. 数据库安全
 
-- PostgreSQL 凭据只能从 GitHub Secrets 注入，不得硬编码。
-- 只读查询使用独立的最小权限数据库账号；不得复用权限未核实的高权限账号。
+- PostgreSQL 凭据只能从现有 GitHub Environment Secret `PROPOSAL` 注入，不得硬编码；解密私钥使用独立 Secret `DB_READER_REQUEST_PRIVATE_KEY`。
+- 只读查询复用现有 `PROPOSAL` 连接 Secret；该 Secret 中的 PostgreSQL 登录角色必须是独立的最小权限只读账号。查询程序会在每次连接后检查数据库角色权限，发现写入、建库、建表或提权能力时拒绝执行。不得为同一套连接配置重复维护 `DB_READER_PROPOSAL` Secret。
 - 不得在日志、终端输出、测试报告和提交中泄露凭据、连接信息或业务记录。
 - 数据库访问必须设置连接级只读，并在每个事务执行 `SET TRANSACTION READ ONLY`。
 - 禁止探针和只读查询程序执行 DDL、DML、任意 SQL 或任何写入操作。
