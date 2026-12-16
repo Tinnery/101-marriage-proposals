@@ -113,7 +113,7 @@ def checkout(request: dict) -> int:
         if any(line.startswith("160000 ") for line in entries):
             raise RequestError(name + " contains a submodule entry")
         lfs = subprocess.run(
-            ["git", "-C", str(path), "grep", "-l", "https://git-lfs.github.com/spec/v1", "HEAD"],
+            ["git", "-C", str(path), "grep", "-l", "version https://git-lfs.github.com/spec/v1", "HEAD"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
