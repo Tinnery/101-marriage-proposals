@@ -23,6 +23,7 @@ from db_reader import (
     encrypt_result,
     parse_issue_body,
     validate_query_spec,
+    validate_readonly_role_facts,
 )
 
 
