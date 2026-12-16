@@ -225,8 +225,13 @@ def _readonly_role_facts():
     }
 
 
-def test_readonly_role_accepts_least_privilege_role():
-    validate_readonly_role_facts(_readonly_role_facts())
+def test_readonly_role_accepts_sequence_grants_for_readonly_transactions():
+    facts = _readonly_role_facts()
+    facts["can_write_sequence_data"] = True
+
+    # Sequence USAGE/UPDATE privileges do not invalidate this reader because
+    # every accepted query runs in an enforced READ ONLY transaction.
+    validate_readonly_role_facts(facts)
 
 
 def test_assert_readonly_role_queries_catalog_in_readonly_transaction():
@@ -264,7 +269,6 @@ def test_assert_readonly_role_rejects_write_capable_database_role():
         "can_create_temp_objects",
         "can_create_schema_objects",
         "can_write_table_data",
-        "can_write_sequence_data",
         "member_of_privileged_write_role",
     ],
 )
