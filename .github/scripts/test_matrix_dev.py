@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from matrix_dev import PROFILES, REPOS, RequestError, SCHEMA, parse_request
+from matrix_dev import PROFILES, REPOS, RequestError, SCHEMA, load_request, parse_request
 
 
 def _request():
@@ -67,3 +67,38 @@ def test_rejects_non_string_profile():
     request["profile"] = ["unit"]
     with pytest.raises(RequestError, match="unsupported"):
         parse_request(json.dumps(request))
+
+
+def _write_event(tmp_path, monkeypatch, *, author="Tinnery", title="[matrix-dev] test", action="opened", repo="Tinnery/101-marriage-proposals"):
+    event = {
+        "action": action,
+        "repository": {"full_name": repo},
+        "issue": {
+            "title": title,
+            "user": {"login": author},
+            "body": json.dumps(_request()),
+        },
+    }
+    event_path = tmp_path / "event.json"
+    event_path.write_text(json.dumps(event), encoding="utf-8")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event_path))
+
+
+def test_load_request_accepts_owner_opened_issue(tmp_path, monkeypatch):
+    _write_event(tmp_path, monkeypatch)
+    assert load_request()["profile"] == "unit"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"author": "contributor"}, "only the repository owner"),
+        ({"title": "not a Matrix request"}, "title must start"),
+        ({"action": "edited"}, "newly opened"),
+        ({"repo": "Tinnery/other-repo"}, "unexpected request repository"),
+    ],
+)
+def test_load_request_rejects_untrusted_issue_context(tmp_path, monkeypatch, kwargs, message):
+    _write_event(tmp_path, monkeypatch, **kwargs)
+    with pytest.raises(RequestError, match=message):
+        load_request()
