@@ -112,7 +112,7 @@ def test_load_request_rejects_untrusted_issue_context(tmp_path, monkeypatch, kwa
     with pytest.raises(RequestError, match=message):
         load_request()
 
-def test_write_source_manifest_publishes_durable_step_output(tmp_path, monkeypatch):
+def test_write_source_manifest_publishes_durable_step_output(tmp_path):
     output = tmp_path / "github-output.txt"
     root = tmp_path / "matrix-dev"
     root.mkdir()
