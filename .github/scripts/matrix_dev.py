@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 SCHEMA = "nooshare.matrix-dev.request.v1"
@@ -27,6 +28,38 @@ SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 class RequestError(ValueError):
     pass
+
+
+def read_junit_summary(path: Path) -> dict[str, object]:
+    """Read test counts and failing case identities without exposing tracebacks.
+
+    Failure messages and captured output may contain SQL values, connection
+    details, or fixture data. The Gateway summary therefore reports case
+    identities only; full diagnostics remain in the authenticated Actions log.
+    """
+    root = ET.parse(path).getroot()
+    suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+    cases = [case for suite in suites for case in suite.findall("testcase")]
+
+    skipped = sum(case.find("skipped") is not None for case in cases)
+    failures = sum(case.find("failure") is not None for case in cases)
+    errors = sum(case.find("error") is not None for case in cases)
+    failed_tests = []
+    for case in cases:
+        if case.find("failure") is None and case.find("error") is None:
+            continue
+        classname = case.get("classname", "")
+        name = case.get("name", "<unnamed>")
+        failed_tests.append(f"{classname}::{name}" if classname else name)
+
+    return {
+        "tests": len(cases),
+        "passed": len(cases) - skipped - failures - errors,
+        "skipped": skipped,
+        "failures": failures,
+        "errors": errors,
+        "failed_tests": failed_tests,
+    }
 
 
 def parse_request(body: str) -> dict:
