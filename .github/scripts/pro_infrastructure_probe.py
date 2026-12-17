@@ -41,6 +41,10 @@ from pathlib import Path
 from typing import Any
 
 
+QUERY_STATEMENT_TIMEOUT = "30s"
+QUERY_LOCK_TIMEOUT = "5s"
+
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -241,8 +245,8 @@ def execute_query(conn, query: str, layer: LayerStatus, item: CollectionItem) ->
         with conn.transaction():
             # Set transaction to read-only with timeouts
             conn.execute("SET TRANSACTION READ ONLY")
-            conn.execute("SET LOCAL statement_timeout = '30s'")
-            conn.execute("SET LOCAL lock_timeout = '5s'")
+            conn.execute(f"SET LOCAL statement_timeout = '{QUERY_STATEMENT_TIMEOUT}'")
+            conn.execute(f"SET LOCAL lock_timeout = '{QUERY_LOCK_TIMEOUT}'")
             
             result = conn.execute(query).fetchall()
             layer.record_success(item, len(result))
@@ -298,7 +302,7 @@ def collect_database_inventory(conn, layer: LayerStatus) -> dict:
     try:
         with conn.transaction():
             conn.execute("SET TRANSACTION READ ONLY")
-            conn.execute("SET LOCAL statement_timeout = '30s'")
+            conn.execute(f"SET LOCAL statement_timeout = '{QUERY_STATEMENT_TIMEOUT}'")
             info = conn.execute(QUERY_DATABASE_INFO).fetchone()
             layer.record_success(db_info_item, 1)
             result["database_name"] = info["database_name"]
@@ -542,15 +546,16 @@ def collect_data_statistics(conn, layer: LayerStatus) -> dict:
 # Main probe orchestrator
 # ---------------------------------------------------------------------------
 
-def probe_postgresql(config: dict, output_dir: Path) -> dict:
-    """Run all four inventory layers and write sanitized evidence."""
+def connect_probe_database(
+    config: dict, *, host: str = "127.0.0.1", port: int = 15432
+):
+    """Open the probe connection with explicit autocommit transaction control."""
     import psycopg
     from psycopg.rows import dict_row
 
-    # Connect with autocommit=True for explicit transaction control
     conn = psycopg.connect(
-        host="127.0.0.1",
-        port=15432,
+        host=host,
+        port=port,
         dbname=config["pg_db"],
         user=config["pg_user"],
         password=config["pg_password"],
@@ -558,9 +563,13 @@ def probe_postgresql(config: dict, output_dir: Path) -> dict:
         autocommit=True,
         row_factory=dict_row,
     )
-
-    # Set application_name for connection identification
     conn.execute("SET application_name = '101-marriage-proposals-probe'")
+    return conn
+
+
+def probe_postgresql(config: dict, output_dir: Path) -> dict:
+    """Run all four inventory layers and write sanitized evidence."""
+    conn = connect_probe_database(config)
 
     layers: list[LayerStatus] = []
 

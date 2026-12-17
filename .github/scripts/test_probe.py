@@ -11,7 +11,9 @@ Tests cover:
 """
 
 import json
+import os
 import sys
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch, call
@@ -30,6 +32,7 @@ from pro_infrastructure_probe import (
     collect_data_statistics,
     compute_overall_status,
     execute_query,
+    connect_probe_database,
     parse_infra_config,
 )
 
@@ -637,40 +640,127 @@ class TestStructuralInventory:
 
 
 # ---------------------------------------------------------------------------
-# Integration test marker (requires real PostgreSQL)
+# Disposable PostgreSQL integration tests
 # ---------------------------------------------------------------------------
 
-# Mark tests that require a real PostgreSQL connection
-requires_pg = pytest.mark.skipif(
-    not Path("/tmp/probe_integration_pg_available").exists(),
-    reason="Integration test: requires real PostgreSQL (set /tmp/probe_integration_pg_available)"
-)
+@pytest.fixture
+def disposable_pg_config():
+    """Connection settings for the workflow-owned disposable PostgreSQL service.
 
-
-@requires_pg
-class TestIntegration:
-    """Integration tests that require a real PostgreSQL connection.
-
-    These tests are skipped in CI unless explicitly enabled.
-    They verify end-to-end behavior against a real database.
+    No PROPOSAL, Pro host, DEV database, or external tunnel credentials are used.
     """
+    raw = os.environ.get("PROBE_TEST_DATABASE_URL")
+    if not raw:
+        pytest.skip("PROBE_TEST_DATABASE_URL is not configured for this test run")
 
-    def test_autocommit_connection(self):
-        """Verify that the probe uses autocommit=True connection."""
-        import psycopg
-        # This test would connect to a real DB and verify autocommit
-        # Placeholder for integration testing
-        pass
+    from psycopg.conninfo import conninfo_to_dict
 
-    def test_read_only_transaction_enforced(self):
-        """Verify that write operations are rejected within probe transactions."""
-        # Would attempt INSERT/UPDATE/DELETE and verify they fail
-        pass
+    parsed = conninfo_to_dict(raw)
+    required = ("dbname", "user", "host", "port")
+    missing = [key for key in required if not parsed.get(key)]
+    if missing:
+        pytest.fail(
+            "PROBE_TEST_DATABASE_URL is missing required connection fields: "
+            + ", ".join(missing)
+        )
+    return {
+        "pg_db": parsed["dbname"],
+        "pg_user": parsed["user"],
+        "pg_password": parsed.get("password", ""),
+        "host": parsed["host"],
+        "port": int(parsed["port"]),
+    }
 
-    def test_statement_timeout_applied(self):
-        """Verify that long-running queries are terminated by statement_timeout."""
-        # Would run pg_sleep(60) and verify it's killed
-        pass
+
+class TestIntegration:
+    """Exercise the real probe transaction boundary on disposable PostgreSQL."""
+
+    def test_autocommit_connection(self, disposable_pg_config):
+        conn = connect_probe_database(
+            disposable_pg_config,
+            host=disposable_pg_config["host"],
+            port=disposable_pg_config["port"],
+        )
+        try:
+            assert conn.autocommit is True
+            row = conn.execute(
+                "SELECT current_database() AS database_name"
+            ).fetchone()
+            assert row["database_name"] == disposable_pg_config["pg_db"]
+        finally:
+            conn.close()
+
+    def test_read_only_transaction_enforced(self, disposable_pg_config):
+        conn = connect_probe_database(
+            disposable_pg_config,
+            host=disposable_pg_config["host"],
+            port=disposable_pg_config["port"],
+        )
+        table = "probe_readonly_" + uuid.uuid4().hex
+        try:
+            # This table is created only in the workflow-owned disposable DB.
+            # Setup and cleanup happen outside the probe's read-only transaction.
+            conn.execute(
+                f'CREATE TABLE public."{table}" (value integer NOT NULL)'
+            )
+            conn.execute(f'INSERT INTO public."{table}" (value) VALUES (1)')
+
+            forbidden_statements = (
+                f'INSERT INTO public."{table}" (value) VALUES (2)',
+                f'UPDATE public."{table}" SET value = 2 WHERE value = 1',
+                f'DELETE FROM public."{table}" WHERE value = 1',
+                f'TRUNCATE TABLE public."{table}"',
+                f'ALTER TABLE public."{table}" ADD COLUMN extra integer',
+                f'DROP TABLE public."{table}"',
+            )
+            for statement in forbidden_statements:
+                layer = LayerStatus(name="integration_readonly")
+                item = layer.add_item("forbidden_write", required=True)
+                assert execute_query(conn, statement, layer, item) is None
+                assert item.completed is False
+                assert item.error is not None
+                assert item.error["sqlstate"] == "25006"
+
+            layer = LayerStatus(name="integration_readonly")
+            item = layer.add_item("verify_original_row", required=True)
+            rows = execute_query(
+                conn,
+                f'SELECT value FROM public."{table}" ORDER BY value',
+                layer,
+                item,
+            )
+            assert rows == [{"value": 1}]
+            assert item.completed is True
+        finally:
+            conn.execute(f'DROP TABLE IF EXISTS public."{table}"')
+            conn.close()
+
+    def test_statement_timeout_applied(self, disposable_pg_config, monkeypatch):
+        import pro_infrastructure_probe as probe
+
+        monkeypatch.setattr(probe, "QUERY_STATEMENT_TIMEOUT", "100ms")
+        conn = connect_probe_database(
+            disposable_pg_config,
+            host=disposable_pg_config["host"],
+            port=disposable_pg_config["port"],
+        )
+        try:
+            layer = LayerStatus(name="integration_timeout")
+            item = layer.add_item("sleep_query", required=True)
+            assert execute_query(conn, "SELECT pg_sleep(0.5)", layer, item) is None
+            assert item.completed is False
+            assert item.error is not None
+            assert item.error["sqlstate"] == "57014"
+
+            # A timed-out statement is isolated; the autocommit connection is
+            # usable by the next explicit read-only transaction.
+            retry_layer = LayerStatus(name="integration_timeout")
+            retry_item = retry_layer.add_item("after_timeout", required=True)
+            rows = execute_query(conn, "SELECT 1 AS value", retry_layer, retry_item)
+            assert rows == [{"value": 1}]
+            assert retry_item.completed is True
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":
