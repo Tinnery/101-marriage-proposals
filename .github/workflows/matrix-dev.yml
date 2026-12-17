@@ -356,6 +356,7 @@ jobs:
           python - "${RUNNER_TEMP}/matrix-dev/warehouse-migration.xml" "${RUNNER_TEMP}/matrix-dev/quant-db-integration.xml" >> "$GITHUB_STEP_SUMMARY" <<'PY'
           from pathlib import Path
           import sys
+          import xml.etree.ElementTree as ET
 
           sys.path.insert(0, ".github/scripts")
           from matrix_dev import read_junit_summary
@@ -375,7 +376,7 @@ jobs:
                   continue
               try:
                   summary = read_junit_summary(path)
-              except (OSError, ValueError) as exc:
+              except (OSError, ET.ParseError, ValueError) as exc:
                   print(f"| {label} | invalid JUnit ({type(exc).__name__}) | — | — | — | — |")
                   continue
               print(
