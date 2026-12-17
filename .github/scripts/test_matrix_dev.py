@@ -132,3 +132,45 @@ def test_write_source_manifest_publishes_durable_step_output(tmp_path):
     assert persisted == manifest
     assert json.loads(base64.b64decode(output_value)) == manifest
 
+
+
+
+def test_read_junit_summary_counts_cases_and_exposes_only_case_identity(tmp_path):
+    from matrix_dev import read_junit_summary
+
+    report = tmp_path / "results.xml"
+    report.write_text(
+        """<?xml version="1.0"?>
+        <testsuites>
+          <testsuite name="integration" tests="4">
+            <testcase classname="tests.integration" name="test_passed" />
+            <testcase classname="tests.integration" name="test_skipped">
+              <skipped message="fixture unavailable" />
+            </testcase>
+            <testcase classname="tests.integration" name="test_failed">
+              <failure message="must not be surfaced">sensitive fixture output</failure>
+            </testcase>
+            <testcase classname="tests.integration" name="test_error">
+              <error message="must not be surfaced">database diagnostic</error>
+            </testcase>
+          </testsuite>
+        </testsuites>
+        """,
+        encoding="utf-8",
+    )
+
+    summary = read_junit_summary(report)
+
+    assert summary == {
+        "tests": 4,
+        "passed": 1,
+        "skipped": 1,
+        "failures": 1,
+        "errors": 1,
+        "failed_tests": [
+            "tests.integration::test_failed",
+            "tests.integration::test_error",
+        ],
+    }
+    assert "sensitive fixture output" not in repr(summary)
+    assert "database diagnostic" not in repr(summary)
