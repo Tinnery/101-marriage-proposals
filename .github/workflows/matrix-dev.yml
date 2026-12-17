@@ -352,3 +352,37 @@ jobs:
           else
             echo "Source checkout did not complete; no repository revisions were executed." >> "$GITHUB_STEP_SUMMARY"
           fi
+
+          python - "${RUNNER_TEMP}/matrix-dev/warehouse-migration.xml" "${RUNNER_TEMP}/matrix-dev/quant-db-integration.xml" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          from pathlib import Path
+          import sys
+          import xml.etree.ElementTree as ET
+
+          sys.path.insert(0, ".github/scripts")
+          from matrix_dev import read_junit_summary
+
+          reports = (
+              ("Warehouse disposable migration", Path(sys.argv[1])),
+              ("Cross-repo PostgreSQL integration", Path(sys.argv[2])),
+          )
+          print()
+          print("### Disposable PostgreSQL test details")
+          print()
+          print("| Suite | Tests | Passed | Skipped | Failures | Errors |")
+          print("|---|---:|---:|---:|---:|---:|")
+          for label, path in reports:
+              if not path.is_file():
+                  print(f"| {label} | not_run | — | — | — | — |")
+                  continue
+              try:
+                  summary = read_junit_summary(path)
+              except (OSError, ET.ParseError, ValueError) as exc:
+                  print(f"| {label} | invalid JUnit ({type(exc).__name__}) | — | — | — | — |")
+                  continue
+              print(
+                  f"| {label} | {summary['tests']} | {summary['passed']} | "
+                  f"{summary['skipped']} | {summary['failures']} | {summary['errors']} |"
+              )
+              for case in summary["failed_tests"]:
+                  print(f"  - Failed case: `{case}`")
+          PY
