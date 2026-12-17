@@ -446,6 +446,144 @@ def test_build_select_uses_primary_key_for_stable_offset_paging():
     assert params == [50, 20]
 
 
+def test_validate_query_spec_accepts_bounded_aggregates_and_grouping():
+    spec = validate_query_spec({
+        "schema": "market",
+        "table": "daily_bar_hfq",
+        "group_by": ["trade_date"],
+        "aggregates": [
+            {"op": "count", "column": "*", "alias": "row_count"},
+            {"op": "count_distinct", "column": "listing_id", "alias": "listing_count"},
+            {"op": "min", "column": "trade_date", "alias": "first_date"},
+            {"op": "max", "column": "trade_date", "alias": "last_date"},
+        ],
+        "filters": [{"column": "trade_date", "op": "gte", "value": "2020-01-01"}],
+        "order_by": [{"column": "trade_date", "direction": "asc"}],
+        "limit": 10,
+        "offset": 0,
+    })
+    assert spec["columns"] == []
+    assert spec["group_by"] == ["trade_date"]
+    assert spec["aggregates"] == [
+        {"op": "count", "column": "*", "alias": "row_count"},
+        {"op": "count_distinct", "column": "listing_id", "alias": "listing_count"},
+        {"op": "min", "column": "trade_date", "alias": "first_date"},
+        {"op": "max", "column": "trade_date", "alias": "last_date"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "overrides,match",
+    [
+        ({"columns": ["listing_id"]}, "columns must be omitted or empty"),
+        ({"aggregates": [{"op": "avg", "column": "close_price", "alias": "x"}]}, "unsupported aggregate operator"),
+        ({"aggregates": [{"op": "count_distinct", "alias": "x"}]}, "count_distinct requires a column"),
+        ({"aggregates": [{"op": "count", "column": "listing_id", "alias": "bad alias"}]}, "aggregate alias must be a PostgreSQL identifier"),
+        ({"aggregates": [{"op": "count", "alias": "x"}, {"op": "count", "alias": "x"}]}, "aggregate aliases must not contain duplicates"),
+        ({"group_by": ["trade_date"], "aggregates": [{"op": "count", "alias": "trade_date"}]}, "must not collide with group_by"),
+        ({"group_by": ["trade_date"], "aggregates": []}, "group_by requires aggregates"),
+        ({"aggregates": [], "columns": []}, "columns must contain between 1 and 128 names"),
+        ({"aggregates": [{"op": "count", "alias": f"c{i}"} for i in range(17)]}, "aggregates must be a list of at most 16 items"),
+        ({"group_by": [f"c{i}" for i in range(9)], "aggregates": [{"op": "count", "alias": "n"}]}, "group_by must be a list of at most 8 columns"),
+    ],
+)
+def test_validate_query_spec_rejects_invalid_aggregate_specs(overrides, match):
+    spec = {
+        "schema": "market",
+        "table": "daily_bar_hfq",
+        "aggregates": [{"op": "count", "column": "*", "alias": "n"}],
+    }
+    spec.update(overrides)
+    with pytest.raises(RequestError, match=match):
+        validate_query_spec(spec)
+
+
+def test_build_select_builds_parameterized_grouped_aggregates():
+    spec = validate_query_spec({
+        "schema": "market",
+        "table": "daily_bar_hfq",
+        "group_by": ["trade_date"],
+        "aggregates": [
+            {"op": "count", "column": "*", "alias": "bar_count"},
+            {"op": "count_distinct", "column": "listing_id", "alias": "listing_count"},
+            {"op": "min", "column": "close_price", "alias": "min_close"},
+        ],
+        "filters": [
+            {"column": "trade_date", "op": "gte", "value": "2020-01-01"},
+            {"column": "listing_id", "op": "is_null"},
+        ],
+        "order_by": [{"column": "trade_date", "direction": "desc"}],
+        "limit": 50,
+        "offset": 100,
+    })
+    statement, params = _build_select(
+        spec, {"trade_date", "listing_id", "close_price"}, ["listing_id", "trade_date"]
+    )
+    rendered = statement.as_string(None)
+    assert '"market"."daily_bar_hfq"' in rendered
+    assert 'COUNT(*) AS "bar_count"' in rendered
+    assert 'COUNT(DISTINCT "listing_id") AS "listing_count"' in rendered
+    assert 'MIN("close_price") AS "min_close"' in rendered
+    assert 'GROUP BY "trade_date"' in rendered
+    assert 'ORDER BY "trade_date" DESC' in rendered
+    assert "2020-01-01" not in rendered
+    assert params == ["2020-01-01", 50, 100]
+
+
+def test_build_select_supports_aggregate_global_row_and_alias_order():
+    spec = validate_query_spec({
+        "schema": "market",
+        "table": "daily_bar_hfq",
+        "aggregates": [
+            {"op": "count", "column": "*", "alias": "row_count"},
+            {"op": "max", "column": "trade_date", "alias": "last_date"},
+        ],
+        "order_by": [{"column": "last_date", "direction": "desc"}],
+        "limit": 1,
+    })
+    statement, params = _build_select(
+        spec, {"trade_date", "listing_id"}, ["listing_id", "trade_date"]
+    )
+    rendered = statement.as_string(None)
+    assert "GROUP BY" not in rendered
+    assert 'ORDER BY "last_date" DESC' in rendered
+    assert "LIMIT %s OFFSET %s" in rendered
+    assert params == [1, 0]
+
+
+def test_build_select_rejects_unknown_aggregate_columns_and_order_columns():
+    spec = validate_query_spec({
+        "schema": "market",
+        "table": "daily_bar_hfq",
+        "group_by": ["trade_date"],
+        "aggregates": [{"op": "count", "column": "*", "alias": "n"}],
+    })
+    with pytest.raises(RequestError, match="group_by column does not exist"):
+        _build_select(spec, {"listing_id"}, ["listing_id"])
+    with pytest.raises(RequestError, match="aggregate column does not exist"):
+        _build_select(
+            validate_query_spec({
+                "schema": "market",
+                "table": "daily_bar_hfq",
+                "aggregates": [{"op": "min", "column": "missing_col", "alias": "m"}],
+            }),
+            {"listing_id"},
+            ["listing_id"],
+        )
+    with pytest.raises(RequestError, match="order_by column does not exist"):
+        _build_select(
+            validate_query_spec({
+                "schema": "market",
+                "table": "daily_bar_hfq",
+                "group_by": ["trade_date"],
+                "aggregates": [{"op": "count", "column": "*", "alias": "n"}],
+                "order_by": [{"column": "listing_id", "direction": "asc"}],
+            }),
+            {"trade_date", "listing_id"},
+            ["listing_id"],
+        )
+
+
 def test_offset_without_order_or_primary_key_is_rejected():
     spec = validate_query_spec({
         "schema": "public",

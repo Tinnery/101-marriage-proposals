@@ -41,6 +41,8 @@ MAX_OFFSET = 100_000
 MAX_RESULT_BYTES = 4 * 1024 * 1024
 MAX_FILTERS = 32
 MAX_COLUMNS = 128
+MAX_GROUP_BY = 8
+MAX_AGGREGATES = 16
 MAX_INVENTORY_TABLES = 300
 MAX_INVENTORY_COLUMNS = 8000
 MAX_INVENTORY_CONSTRAINTS = 3000
@@ -51,6 +53,7 @@ IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
 SYSTEM_SCHEMAS = {"pg_catalog", "information_schema"}
 ALLOWED_RELKINDS = {"r", "p", "m"}  # table, partitioned table, materialized view
 ALLOWED_OPERATORS = {"eq": "=", "ne": "<>", "gt": ">", "gte": ">=", "lt": "<", "lte": "<="}
+ALLOWED_AGGREGATES = {"count", "count_distinct", "min", "max"}
 
 
 class RequestError(ValueError):
@@ -184,7 +187,7 @@ def decrypt_request(encrypted_request_b64: str, private_key_pem: str) -> dict[st
 def validate_query_spec(spec: dict[str, Any]) -> dict[str, Any]:
     allowed = {
         "schema", "table", "columns", "filters", "order_by", "limit", "offset",
-        "include_schema_inventory", "include_schema_details",
+        "include_schema_inventory", "include_schema_details", "group_by", "aggregates",
     }
     unknown = set(spec) - allowed
     if unknown:
@@ -203,8 +206,48 @@ def validate_query_spec(spec: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(include_schema_details, bool):
         raise RequestError("include_schema_details must be a boolean")
 
-    columns = spec.get("columns")
-    if not isinstance(columns, list) or not columns or len(columns) > MAX_COLUMNS:
+    group_by = spec.get("group_by", [])
+    if not isinstance(group_by, list) or len(group_by) > MAX_GROUP_BY:
+        raise RequestError(f"group_by must be a list of at most {MAX_GROUP_BY} columns")
+    group_by = [_validate_identifier(c, "group_by column") for c in group_by]
+    if len(set(group_by)) != len(group_by):
+        raise RequestError("group_by columns must not contain duplicates")
+
+    raw_aggregates = spec.get("aggregates", [])
+    if not isinstance(raw_aggregates, list) or len(raw_aggregates) > MAX_AGGREGATES:
+        raise RequestError(f"aggregates must be a list of at most {MAX_AGGREGATES} items")
+    normalized_aggregates = []
+    for item in raw_aggregates:
+        if not isinstance(item, dict) or set(item) - {"op", "column", "alias"}:
+            raise RequestError("each aggregate must contain op, alias, and optional column")
+        op = item.get("op")
+        if op not in ALLOWED_AGGREGATES:
+            raise RequestError("unsupported aggregate operator")
+        alias = _validate_identifier(item.get("alias"), "aggregate alias")
+        if op == "count":
+            column = item.get("column", "*")
+            if column != "*":
+                column = _validate_identifier(column, "aggregate column")
+        else:
+            column = item.get("column")
+            if column == "*" or column is None:
+                raise RequestError(f"{op} requires a column")
+            column = _validate_identifier(column, "aggregate column")
+        normalized_aggregates.append({"op": op, "column": column, "alias": alias})
+    aliases = [item["alias"] for item in normalized_aggregates]
+    if len(set(aliases)) != len(aliases):
+        raise RequestError("aggregate aliases must not contain duplicates")
+    if set(aliases) & set(group_by):
+        raise RequestError("aggregate aliases must not collide with group_by columns")
+
+    if group_by and not normalized_aggregates:
+        raise RequestError("group_by requires aggregates")
+    columns = spec.get("columns", [])
+    if not isinstance(columns, list) or len(columns) > MAX_COLUMNS:
+        raise RequestError(f"columns must contain between 1 and {MAX_COLUMNS} names")
+    if normalized_aggregates and columns:
+        raise RequestError("columns must be omitted or empty when aggregates are requested")
+    if not normalized_aggregates and not columns:
         raise RequestError(f"columns must contain between 1 and {MAX_COLUMNS} names")
     columns = [_validate_identifier(c, "column") for c in columns]
     if len(set(columns)) != len(columns):
@@ -255,26 +298,62 @@ def validate_query_spec(spec: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "schema": schema, "table": table, "columns": columns,
+        "group_by": group_by, "aggregates": normalized_aggregates,
         "filters": normalized_filters, "order_by": normalized_order,
         "limit": limit, "offset": offset,
         "include_schema_inventory": include_schema_inventory,
         "include_schema_details": include_schema_details,
     }
 
+def _aggregate_expression(item: dict[str, Any]):
+    op = item["op"]
+    column = item["column"]
+    if op == "count" and column == "*":
+        return sql.SQL("COUNT(*)")
+    identifier = sql.Identifier(column)
+    if op == "count":
+        return sql.SQL("COUNT({})").format(identifier)
+    if op == "count_distinct":
+        return sql.SQL("COUNT(DISTINCT {})").format(identifier)
+    if op == "min":
+        return sql.SQL("MIN({})").format(identifier)
+    return sql.SQL("MAX({})").format(identifier)
+
+
 def _build_select(spec: dict[str, Any], available_columns: set[str], primary_key: list[str]):
     """Build a parameterized SELECT; identifiers are quoted, values are bound."""
-    for column in spec["columns"]:
-        if column not in available_columns:
-            raise RequestError("requested column does not exist on selected relation")
+    aggregates = spec.get("aggregates", [])
+    group_by = spec.get("group_by", [])
+    if aggregates:
+        output_columns = list(group_by) + [item["alias"] for item in aggregates]
+        for column in group_by:
+            if column not in available_columns:
+                raise RequestError("group_by column does not exist on selected relation")
+        for item in aggregates:
+            if item["column"] != "*" and item["column"] not in available_columns:
+                raise RequestError("aggregate column does not exist on selected relation")
+        select_items = [sql.Identifier(c) for c in group_by] + [
+            sql.SQL("{} AS {}").format(
+                _aggregate_expression(item), sql.Identifier(item["alias"])
+            )
+            for item in aggregates
+        ]
+    else:
+        output_columns = list(spec["columns"])
+        for column in output_columns:
+            if column not in available_columns:
+                raise RequestError("requested column does not exist on selected relation")
+        select_items = [sql.Identifier(c) for c in output_columns]
     for item in spec["filters"]:
         if item["column"] not in available_columns:
             raise RequestError("filter column does not exist on selected relation")
+    valid_order_columns = output_columns if aggregates else available_columns
     for item in spec["order_by"]:
-        if item["column"] not in available_columns:
+        if item["column"] not in valid_order_columns:
             raise RequestError("order_by column does not exist on selected relation")
 
     query = sql.SQL("SELECT {columns} FROM {relation}").format(
-        columns=sql.SQL(", ").join(sql.Identifier(c) for c in spec["columns"]),
+        columns=sql.SQL(", ").join(select_items),
         relation=sql.Identifier(spec["schema"], spec["table"]),
     )
     params: list[Any] = []
@@ -296,11 +375,22 @@ def _build_select(spec: dict[str, Any], available_columns: set[str], primary_key
     if clauses:
         query += sql.SQL(" WHERE ") + sql.SQL(" AND ").join(clauses)
 
+    if aggregates and group_by:
+        query += sql.SQL(" GROUP BY ") + sql.SQL(", ").join(
+            sql.Identifier(c) for c in group_by
+        )
+
     order = spec["order_by"]
-    if not order and primary_key:
-        order = [{"column": c, "direction": "asc"} for c in primary_key]
-    if not order and spec["offset"] > 0:
-        raise RequestError("offset pagination requires order_by or a primary key")
+    if aggregates:
+        if not order and group_by:
+            order = [{"column": c, "direction": "asc"} for c in group_by]
+        if not order and spec["offset"] > 0:
+            raise RequestError("offset pagination requires order_by or group_by")
+    else:
+        if not order and primary_key:
+            order = [{"column": c, "direction": "asc"} for c in primary_key]
+        if not order and spec["offset"] > 0:
+            raise RequestError("offset pagination requires order_by or a primary key")
     if order:
         order_expr = []
         for item in order:
@@ -691,7 +781,8 @@ def read_table(conn, spec: dict[str, Any]) -> dict[str, Any]:
     """Read a bounded page plus database identity in a single READ ONLY transaction."""
     with conn.transaction():
         conn.execute("SET TRANSACTION READ ONLY")
-        conn.execute("SET LOCAL statement_timeout = '15s'")
+        statement_timeout = "60s" if spec.get("aggregates") else "15s"
+        conn.execute(f"SET LOCAL statement_timeout = '{statement_timeout}'")
         conn.execute("SET LOCAL lock_timeout = '3s'")
         conn.execute("SET LOCAL idle_in_transaction_session_timeout = '30s'")
         captured_at = datetime.now(timezone.utc).isoformat()
