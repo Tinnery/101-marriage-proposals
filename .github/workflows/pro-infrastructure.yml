@@ -23,6 +23,8 @@ on:
       - '.github/scripts/test_probe.py'
       - '.github/scripts/db_reader.py'
       - '.github/scripts/test_db_reader.py'
+      - '.github/scripts/rustfs_object_get.py'
+      - '.github/scripts/test_rustfs_object_get.py'
       - '.github/scripts/db_reader_request_public.pem'
 
   # Manual trigger: run exactly one selected Pro infrastructure probe.
