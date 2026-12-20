@@ -82,6 +82,97 @@ def test_validate_query_spec_normalizes_defaults():
 
 
 
+def test_annual_report_pit_reconciliation_is_a_fixed_selector():
+    spec = validate_query_spec({
+        "schema": "annual_semi",
+        "table": "reconciled_report",
+        "include_annual_report_pit_reconciliation": True,
+    })
+    assert spec["include_annual_report_pit_reconciliation"] is True
+    assert spec["columns"] == []
+    assert spec["filters"] == []
+    assert spec["aggregates"] == []
+    assert spec["limit"] == 100
+    assert spec["offset"] == 0
+
+
+@pytest.mark.parametrize(
+    "request",
+    [
+        {
+            "schema": "ju",
+            "table": "pub_date",
+            "include_annual_report_pit_reconciliation": True,
+        },
+        {
+            "schema": "annual_semi",
+            "table": "reconciled_report",
+            "include_annual_report_pit_reconciliation": True,
+            "filters": [{"column": "stock_code", "op": "eq", "value": "000001"}],
+        },
+        {
+            "schema": "annual_semi",
+            "table": "reconciled_report",
+            "include_annual_report_pit_reconciliation": True,
+            "columns": ["stock_code"],
+        },
+    ],
+)
+def test_annual_report_pit_reconciliation_rejects_scope_expansion(request):
+    with pytest.raises(RequestError):
+        validate_query_spec(request)
+
+
+def test_read_table_runs_annual_report_pit_reconciliation_as_fixed_readonly_aggregate(monkeypatch):
+    import db_reader
+
+    conn = MagicMock()
+    rows = [{
+        "report_year": 2025,
+        "period": 2,
+        "reconciled_slots": 5000,
+        "ju_present_slots": 4990,
+        "cninfo_present_slots": 4988,
+        "both_missing_slots": 5,
+        "both_unique_dates_equal": 4900,
+        "both_unique_dates_conflict": 30,
+        "any_multi_candidate_slots": 0,
+    }]
+    conn.execute.return_value.fetchall.return_value = rows
+    monkeypatch.setattr(
+        db_reader,
+        "_database_identity",
+        lambda _conn: {
+            "database_name": "nooshare_dev",
+            "database_user": "ci",
+            "current_schema": "public",
+            "server_version": "PostgreSQL 18.1",
+            "server_version_num": 180001,
+        },
+    )
+    monkeypatch.setattr(
+        db_reader,
+        "_relation_metadata",
+        lambda *_args: pytest.fail("fixed cross-schema query must not use caller relation metadata"),
+    )
+
+    spec = validate_query_spec({
+        "schema": "annual_semi",
+        "table": "reconciled_report",
+        "include_annual_report_pit_reconciliation": True,
+    })
+    result = db_reader.read_table(conn, spec)
+
+    calls = [call.args[0] for call in conn.execute.call_args_list]
+    assert calls[0] == "SET TRANSACTION READ ONLY"
+    assert calls[1] == "SET LOCAL statement_timeout = '60s'"
+    assert calls[-1] == db_reader.ANNUAL_REPORT_PIT_RECONCILIATION_SQL
+    assert "GROUP BY report_year, period" in calls[-1]
+    assert result["row_count"] == 1
+    assert result["rows"] == rows
+    assert "stock_code" not in result["rows"][0]
+
+
 def test_validate_query_spec_inventory_opt_in_is_explicit():
     spec = _base_spec(include_schema_inventory=True)
     assert validate_query_spec(spec)["include_schema_inventory"] is True
