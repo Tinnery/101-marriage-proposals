@@ -32,6 +32,7 @@ from psycopg.rows import dict_row
 
 # Reuse the already-tested Pro stunnel and secret parsing implementation.
 from pro_infrastructure_probe import parse_infra_config, start_stunnel
+from annual_report_pit_reconciliation import run_annual_report_pit_reconciliation
 
 SCHEMA_VERSION = "nooshare.db-read.result.v2"
 REQUEST_SCHEMA_VERSION = "nooshare.db-read.request.v1"
@@ -188,7 +189,8 @@ def decrypt_request(encrypted_request_b64: str, private_key_pem: str) -> dict[st
 def validate_query_spec(spec: dict[str, Any]) -> dict[str, Any]:
     allowed = {
         "schema", "table", "columns", "filters", "order_by", "limit", "offset",
-        "include_schema_inventory", "include_schema_details", "group_by", "aggregates",
+        "include_schema_inventory", "include_schema_details",
+        "include_annual_report_pit_reconciliation", "group_by", "aggregates",
     }
     unknown = set(spec) - allowed
     if unknown:
@@ -198,6 +200,39 @@ def validate_query_spec(spec: dict[str, Any]) -> dict[str, Any]:
     table = _validate_identifier(spec.get("table"), "table")
     if schema in SYSTEM_SCHEMAS or schema.startswith("pg_toast") or schema.startswith("pg_temp"):
         raise RequestError("system schemas are not queryable")
+
+    include_annual_report_pit_reconciliation = spec.get(
+        "include_annual_report_pit_reconciliation", False
+    )
+    if not isinstance(include_annual_report_pit_reconciliation, bool):
+        raise RequestError("include_annual_report_pit_reconciliation must be a boolean")
+    if include_annual_report_pit_reconciliation:
+        # Fixed, aggregate-only cross-schema audit. No caller-supplied columns,
+        # predicates, joins, ordering, SQL, or output row identities are accepted.
+        if set(spec) != {
+            "schema", "table", "include_annual_report_pit_reconciliation"
+        }:
+            raise RequestError(
+                "annual report PIT reconciliation accepts only its fixed schema/table selector"
+            )
+        if schema != "annual_semi" or table != "reconciled_report":
+            raise RequestError(
+                "annual report PIT reconciliation is restricted to annual_semi.reconciled_report"
+            )
+        return {
+            "schema": schema,
+            "table": table,
+            "columns": [],
+            "group_by": [],
+            "aggregates": [],
+            "filters": [],
+            "order_by": [],
+            "limit": 100,
+            "offset": 0,
+            "include_schema_inventory": False,
+            "include_schema_details": False,
+            "include_annual_report_pit_reconciliation": True,
+        }
 
     include_schema_inventory = spec.get("include_schema_inventory", False)
     if not isinstance(include_schema_inventory, bool):
@@ -304,6 +339,7 @@ def validate_query_spec(spec: dict[str, Any]) -> dict[str, Any]:
         "limit": limit, "offset": offset,
         "include_schema_inventory": include_schema_inventory,
         "include_schema_details": include_schema_details,
+        "include_annual_report_pit_reconciliation": False,
     }
 
 def _aggregate_expression(item: dict[str, Any]):
@@ -782,7 +818,11 @@ def read_table(conn, spec: dict[str, Any]) -> dict[str, Any]:
     """Read a bounded page plus database identity in a single READ ONLY transaction."""
     with conn.transaction():
         conn.execute("SET TRANSACTION READ ONLY")
-        statement_timeout = "60s" if spec.get("aggregates") else "15s"
+        statement_timeout = (
+            "60s"
+            if spec.get("aggregates") or spec["include_annual_report_pit_reconciliation"]
+            else "15s"
+        )
         conn.execute(f"SET LOCAL statement_timeout = '{statement_timeout}'")
         conn.execute("SET LOCAL lock_timeout = '3s'")
         conn.execute("SET LOCAL idle_in_transaction_session_timeout = '30s'")
@@ -798,9 +838,14 @@ def read_table(conn, spec: dict[str, Any]) -> dict[str, Any]:
             if spec["include_schema_details"]
             else None
         )
-        available_columns, primary_key = _relation_metadata(conn, spec["schema"], spec["table"])
-        statement, parameters = _build_select(spec, available_columns, primary_key)
-        rows = conn.execute(statement, parameters).fetchall()
+        if spec["include_annual_report_pit_reconciliation"]:
+            rows = run_annual_report_pit_reconciliation(conn)
+        else:
+            available_columns, primary_key = _relation_metadata(
+                conn, spec["schema"], spec["table"]
+            )
+            statement, parameters = _build_select(spec, available_columns, primary_key)
+            rows = conn.execute(statement, parameters).fetchall()
         normalized_rows = [{k: _json_value(v) for k, v in row.items()} for row in rows]
 
     result = {
