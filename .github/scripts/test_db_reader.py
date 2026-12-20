@@ -97,7 +97,7 @@ def test_annual_report_pit_reconciliation_is_a_fixed_selector():
 
 
 @pytest.mark.parametrize(
-    "request",
+    "spec",
     [
         {
             "schema": "ju",
@@ -118,9 +118,9 @@ def test_annual_report_pit_reconciliation_is_a_fixed_selector():
         },
     ],
 )
-def test_annual_report_pit_reconciliation_rejects_scope_expansion(request):
+def test_annual_report_pit_reconciliation_rejects_scope_expansion(spec):
     with pytest.raises(RequestError):
-        validate_query_spec(request)
+        validate_query_spec(spec)
 
 
 def test_read_table_runs_annual_report_pit_reconciliation_as_fixed_readonly_aggregate(monkeypatch):
