@@ -918,7 +918,7 @@ def _write_failure_diagnostics(output_dir: Path, diagnostics: dict[str, Any]) ->
     """Persist only allowlisted diagnostic metadata; never serialize exception text."""
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / "failure-diagnostics.json").write_text(
-        json.dumps(diagnostics, ensure_ascii=False, indent=2) + "\\n",
+        json.dumps(diagnostics, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
 
