@@ -188,7 +188,8 @@ def decrypt_request(encrypted_request_b64: str, private_key_pem: str) -> dict[st
 def validate_query_spec(spec: dict[str, Any]) -> dict[str, Any]:
     allowed = {
         "schema", "table", "columns", "filters", "order_by", "limit", "offset",
-        "include_schema_inventory", "include_schema_details", "group_by", "aggregates",
+        "include_schema_inventory", "include_schema_details",
+        "include_annual_report_pit_reconciliation", "group_by", "aggregates",
     }
     unknown = set(spec) - allowed
     if unknown:
@@ -198,6 +199,39 @@ def validate_query_spec(spec: dict[str, Any]) -> dict[str, Any]:
     table = _validate_identifier(spec.get("table"), "table")
     if schema in SYSTEM_SCHEMAS or schema.startswith("pg_toast") or schema.startswith("pg_temp"):
         raise RequestError("system schemas are not queryable")
+
+    include_annual_report_pit_reconciliation = spec.get(
+        "include_annual_report_pit_reconciliation", False
+    )
+    if not isinstance(include_annual_report_pit_reconciliation, bool):
+        raise RequestError("include_annual_report_pit_reconciliation must be a boolean")
+    if include_annual_report_pit_reconciliation:
+        # Fixed, aggregate-only cross-schema audit. No caller-supplied columns,
+        # predicates, joins, ordering, SQL, or output row identities are accepted.
+        if set(spec) != {
+            "schema", "table", "include_annual_report_pit_reconciliation"
+        }:
+            raise RequestError(
+                "annual report PIT reconciliation accepts only its fixed schema/table selector"
+            )
+        if schema != "annual_semi" or table != "reconciled_report":
+            raise RequestError(
+                "annual report PIT reconciliation is restricted to annual_semi.reconciled_report"
+            )
+        return {
+            "schema": schema,
+            "table": table,
+            "columns": [],
+            "group_by": [],
+            "aggregates": [],
+            "filters": [],
+            "order_by": [],
+            "limit": 100,
+            "offset": 0,
+            "include_schema_inventory": False,
+            "include_schema_details": False,
+            "include_annual_report_pit_reconciliation": True,
+        }
 
     include_schema_inventory = spec.get("include_schema_inventory", False)
     if not isinstance(include_schema_inventory, bool):
@@ -304,6 +338,7 @@ def validate_query_spec(spec: dict[str, Any]) -> dict[str, Any]:
         "limit": limit, "offset": offset,
         "include_schema_inventory": include_schema_inventory,
         "include_schema_details": include_schema_details,
+        "include_annual_report_pit_reconciliation": False,
     }
 
 def _aggregate_expression(item: dict[str, Any]):
@@ -778,7 +813,24 @@ def _authorized_schema_details(conn) -> dict[str, Any]:
     }
 
 
-def read_table(conn, spec: dict[str, Any]) -> dict[str, Any]:
+ANNUAL_REPORT_PIT_RECONCILIATION_SQL = """\
+WITH report_slots AS (
+    SELECT
+        stock_code,
+        report_year,
+        period,
+        report_year::text || 'q' || period::text AS normalized_period
+    FROM annual_semi.reconciled_report
+),
+ju_candidates AS (
+    SELECT
+        stock_code,
+        lower(btrim(period)) AS normalized_period,
+        COUNT(*)::bigint AS candidate_count,
+        COUNT(pub_date)::bigint AS dated_candidate_count,
+        MIN(pub_date) AS min_pub_date
+    FROM ju.pub_date
+    WHERE lower(btrim(period)) ~ '^[0-9]{4}q[1-4]
     """Read a bounded page plus database identity in a single READ ONLY transaction."""
     with conn.transaction():
         conn.execute("SET TRANSACTION READ ONLY")
@@ -821,6 +873,1151 @@ def read_table(conn, spec: dict[str, Any]) -> dict[str, Any]:
         raise RequestError("query result exceeds the 4 MiB output limit; reduce columns or limit")
     return result
 
+
+def _json_value(value: Any) -> Any:
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, (date, datetime, time)):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, UUID):
+        return str(value)
+    if isinstance(value, bytes):
+        return {"__bytes_base64__": base64.b64encode(value).decode("ascii")}
+    if isinstance(value, dict):
+        return {str(k): _json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_value(v) for v in value]
+    raise RequestError("query returned an unsupported data type")
+
+
+def _public_key_from_b64(public_key_b64: str):
+    public_key_pem = _b64decode(public_key_b64, "result_public_key_b64")
+    try:
+        key = load_pem_public_key(public_key_pem)
+    except Exception as exc:
+        raise RequestError("result public key is invalid") from exc
+    if not isinstance(key, rsa.RSAPublicKey) or key.key_size < 2048:
+        raise RequestError("result public key must be RSA 2048-bit or stronger")
+    return key
+
+
+def encrypt_result(result: dict[str, Any], result_public_key_b64: str) -> bytes:
+    """Encrypt JSON with AES-256-GCM and wrap the key with recipient RSA-OAEP."""
+    public_key = _public_key_from_b64(result_public_key_b64)
+    plaintext = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(plaintext) > MAX_RESULT_BYTES:
+        raise RequestError("query result exceeds the 4 MiB output limit")
+    data_key = secrets.token_bytes(32)
+    nonce = secrets.token_bytes(12)
+    ciphertext = AESGCM(data_key).encrypt(nonce, plaintext, AAD)
+    wrapped_key = public_key.encrypt(
+        data_key,
+        padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None),
+    )
+    envelope = {
+        "schema_version": ENVELOPE_SCHEMA_VERSION,
+        "algorithm": "RSA-OAEP-SHA256+AES-256-GCM",
+        "wrapped_key_b64": base64.b64encode(wrapped_key).decode("ascii"),
+        "nonce_b64": base64.b64encode(nonce).decode("ascii"),
+        "ciphertext_b64": base64.b64encode(ciphertext).decode("ascii"),
+    }
+    return json.dumps(envelope, separators=(",", ":")).encode("utf-8")
+
+
+def _write_encrypted_output(result: dict[str, Any], public_key_b64: str, output_dir: Path) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    encrypted = encrypt_result(result, public_key_b64)
+    encrypted_path = output_dir / "result.json.enc"
+    encrypted_path.write_bytes(encrypted)
+    manifest = {
+        "schema_version": "nooshare.db-read.artifact.v1",
+        "encrypted_file": encrypted_path.name,
+        "encrypted_size_bytes": len(encrypted),
+        "sha256": hashlib.sha256(encrypted).hexdigest(),
+    }
+    (output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+
+def _safe_failure_diagnostics(phase: str, exc: BaseException) -> dict[str, Any]:
+    """Return bounded failure metadata without exception messages or connection details."""
+    sqlstate = getattr(exc, "sqlstate", None)
+    if not isinstance(sqlstate, str) or not re.fullmatch(r"[0-9A-Z]{5}", sqlstate):
+        sqlstate = None
+
+    frames = traceback.extract_tb(exc.__traceback__) if exc.__traceback__ else []
+    location = None
+    if frames:
+        frame = frames[-1]
+        location = {
+            "file": Path(frame.filename).name,
+            "line": frame.lineno,
+            "function": frame.name,
+        }
+
+    return {
+        "schema_version": "nooshare.db-read.failure-diagnostics.v1",
+        "status": "FAIL",
+        "phase": phase,
+        "exception_class": type(exc).__name__,
+        "sqlstate": sqlstate,
+        "location": location,
+    }
+
+
+def _write_failure_diagnostics(output_dir: Path, diagnostics: dict[str, Any]) -> None:
+    """Persist only allowlisted diagnostic metadata; never serialize exception text."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "failure-diagnostics.json").write_text(
+        json.dumps(diagnostics, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _format_failure_diagnostics(diagnostics: dict[str, Any]) -> str:
+    location = diagnostics.get("location")
+    if isinstance(location, dict):
+        location_text = (
+            f"{location['file']}:{location['line']}:{location['function']}"
+        )
+    else:
+        location_text = "unavailable"
+    return (
+        f"phase={diagnostics['phase']} "
+        f"class={diagnostics['exception_class']} "
+        f"sqlstate={diagnostics['sqlstate'] or 'unavailable'} "
+        f"location={location_text}"
+    )
+
+
+def run() -> int:
+    """GitHub Actions entry point. Prints status and sanitized failure metadata only."""
+    phase = "event_payload"
+    output_dir = Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir())) / "pro-db-read"
+    try:
+        event_path = os.environ.get("GITHUB_EVENT_PATH")
+        if not event_path:
+            raise RequestError("GitHub event payload is unavailable")
+        event = json.loads(Path(event_path).read_text(encoding="utf-8"))
+        issue = event.get("issue") or {}
+
+        phase = "issue_authorization"
+        if issue.get("user", {}).get("login") != "Tinnery":
+            raise RequestError("request author is not authorized")
+        if not str(issue.get("title", "")).startswith("[db-read]"):
+            raise RequestError("issue is not a database read request")
+
+        phase = "request_envelope"
+        encrypted_request, result_public_key_b64 = parse_issue_body(issue.get("body") or "")
+        request_private_key = os.environ.get("DB_READER_REQUEST_PRIVATE_KEY", "")
+        if not request_private_key:
+            raise RequestError("database read request key secret is not configured")
+
+        phase = "request_key_validation"
+        assert_request_private_key_matches_repository(request_private_key)
+
+        phase = "request_decryption"
+        spec = decrypt_request(encrypted_request, request_private_key)
+
+        phase = "database_config"
+        raw_config = os.environ.get("PROPOSAL", "")
+        if not raw_config:
+            raise RequestError("existing PROPOSAL database connection secret is not configured")
+        config = parse_infra_config(raw_config)
+
+        with tempfile.TemporaryDirectory(prefix="101-db-reader-") as temp_dir:
+            phase = "stunnel_start"
+            stunnel = start_stunnel(config, Path(temp_dir))
+            try:
+                import psycopg
+
+                phase = "database_connect"
+                conn = psycopg.connect(
+                    host="127.0.0.1", port=15432,
+                    dbname=config["pg_db"], user=config["pg_user"],
+                    password=config["pg_password"], connect_timeout=10,
+                    autocommit=True, row_factory=dict_row,
+                    options="-c default_transaction_read_only=on",
+                )
+                try:
+                    phase = "readonly_role_audit"
+                    # Check actual database-role privileges before reading any business relation.
+                    assert_readonly_role(conn)
+
+                    phase = "readonly_query"
+                    result = read_table(conn, spec)
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        phase = "database_close"
+                        raise
+            finally:
+                try:
+                    stunnel.terminate()
+                    try:
+                        stunnel.wait(timeout=5)
+                    except Exception:
+                        stunnel.kill()
+                        stunnel.wait(timeout=5)
+                except Exception:
+                    phase = "stunnel_cleanup"
+                    raise
+
+        phase = "artifact_encryption"
+        _write_encrypted_output(result, result_public_key_b64, output_dir)
+        print("Encrypted database query artifact created successfully.")
+        return 0
+    except RequestError as exc:
+        diagnostics = _safe_failure_diagnostics(phase, exc)
+        _write_failure_diagnostics(output_dir, diagnostics)
+        print(
+            "DB_READ_REQUEST_ERROR: "
+            + _format_failure_diagnostics(diagnostics),
+            file=sys.stderr,
+        )
+        return 2
+    except Exception as exc:
+        # Never emit exception messages: they may contain SQL values or connection details.
+        diagnostics = _safe_failure_diagnostics(phase, exc)
+        _write_failure_diagnostics(output_dir, diagnostics)
+        print(
+            "DB_READ_ERROR: "
+            + _format_failure_diagnostics(diagnostics),
+            file=sys.stderr,
+        )
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(run())
+
+    GROUP BY stock_code, lower(btrim(period))
+),
+cninfo_candidates AS (
+    SELECT
+        stock_code,
+        lower(btrim(period)) AS normalized_period,
+        COUNT(*)::bigint AS candidate_count,
+        COUNT(pub_date)::bigint AS dated_candidate_count,
+        MIN(pub_date) AS min_pub_date
+    FROM cninfo.pub_date
+    WHERE lower(btrim(period)) ~ '^[0-9]{4}q[1-4]
+    """Read a bounded page plus database identity in a single READ ONLY transaction."""
+    with conn.transaction():
+        conn.execute("SET TRANSACTION READ ONLY")
+        statement_timeout = "60s" if spec.get("aggregates") else "15s"
+        conn.execute(f"SET LOCAL statement_timeout = '{statement_timeout}'")
+        conn.execute("SET LOCAL lock_timeout = '3s'")
+        conn.execute("SET LOCAL idle_in_transaction_session_timeout = '30s'")
+        captured_at = datetime.now(timezone.utc).isoformat()
+        database_identity = _database_identity(conn)
+        schema_inventory = (
+            _authorized_schema_inventory(conn)
+            if spec["include_schema_inventory"]
+            else None
+        )
+        schema_details = (
+            _authorized_schema_details(conn)
+            if spec["include_schema_details"]
+            else None
+        )
+        available_columns, primary_key = _relation_metadata(conn, spec["schema"], spec["table"])
+        statement, parameters = _build_select(spec, available_columns, primary_key)
+        rows = conn.execute(statement, parameters).fetchall()
+        normalized_rows = [{k: _json_value(v) for k, v in row.items()} for row in rows]
+
+    result = {
+        "schema_version": SCHEMA_VERSION,
+        "captured_at": captured_at,
+        "database_identity": database_identity,
+        "query": spec,
+        "row_count": len(normalized_rows),
+        "rows": normalized_rows,
+    }
+    if schema_inventory is not None:
+        result["schema_inventory"] = schema_inventory
+    if schema_details is not None:
+        result["schema_details"] = schema_details
+
+    encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(encoded) > MAX_RESULT_BYTES:
+        raise RequestError("query result exceeds the 4 MiB output limit; reduce columns or limit")
+    return result
+
+
+def _json_value(value: Any) -> Any:
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, (date, datetime, time)):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, UUID):
+        return str(value)
+    if isinstance(value, bytes):
+        return {"__bytes_base64__": base64.b64encode(value).decode("ascii")}
+    if isinstance(value, dict):
+        return {str(k): _json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_value(v) for v in value]
+    raise RequestError("query returned an unsupported data type")
+
+
+def _public_key_from_b64(public_key_b64: str):
+    public_key_pem = _b64decode(public_key_b64, "result_public_key_b64")
+    try:
+        key = load_pem_public_key(public_key_pem)
+    except Exception as exc:
+        raise RequestError("result public key is invalid") from exc
+    if not isinstance(key, rsa.RSAPublicKey) or key.key_size < 2048:
+        raise RequestError("result public key must be RSA 2048-bit or stronger")
+    return key
+
+
+def encrypt_result(result: dict[str, Any], result_public_key_b64: str) -> bytes:
+    """Encrypt JSON with AES-256-GCM and wrap the key with recipient RSA-OAEP."""
+    public_key = _public_key_from_b64(result_public_key_b64)
+    plaintext = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(plaintext) > MAX_RESULT_BYTES:
+        raise RequestError("query result exceeds the 4 MiB output limit")
+    data_key = secrets.token_bytes(32)
+    nonce = secrets.token_bytes(12)
+    ciphertext = AESGCM(data_key).encrypt(nonce, plaintext, AAD)
+    wrapped_key = public_key.encrypt(
+        data_key,
+        padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None),
+    )
+    envelope = {
+        "schema_version": ENVELOPE_SCHEMA_VERSION,
+        "algorithm": "RSA-OAEP-SHA256+AES-256-GCM",
+        "wrapped_key_b64": base64.b64encode(wrapped_key).decode("ascii"),
+        "nonce_b64": base64.b64encode(nonce).decode("ascii"),
+        "ciphertext_b64": base64.b64encode(ciphertext).decode("ascii"),
+    }
+    return json.dumps(envelope, separators=(",", ":")).encode("utf-8")
+
+
+def _write_encrypted_output(result: dict[str, Any], public_key_b64: str, output_dir: Path) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    encrypted = encrypt_result(result, public_key_b64)
+    encrypted_path = output_dir / "result.json.enc"
+    encrypted_path.write_bytes(encrypted)
+    manifest = {
+        "schema_version": "nooshare.db-read.artifact.v1",
+        "encrypted_file": encrypted_path.name,
+        "encrypted_size_bytes": len(encrypted),
+        "sha256": hashlib.sha256(encrypted).hexdigest(),
+    }
+    (output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+
+def _safe_failure_diagnostics(phase: str, exc: BaseException) -> dict[str, Any]:
+    """Return bounded failure metadata without exception messages or connection details."""
+    sqlstate = getattr(exc, "sqlstate", None)
+    if not isinstance(sqlstate, str) or not re.fullmatch(r"[0-9A-Z]{5}", sqlstate):
+        sqlstate = None
+
+    frames = traceback.extract_tb(exc.__traceback__) if exc.__traceback__ else []
+    location = None
+    if frames:
+        frame = frames[-1]
+        location = {
+            "file": Path(frame.filename).name,
+            "line": frame.lineno,
+            "function": frame.name,
+        }
+
+    return {
+        "schema_version": "nooshare.db-read.failure-diagnostics.v1",
+        "status": "FAIL",
+        "phase": phase,
+        "exception_class": type(exc).__name__,
+        "sqlstate": sqlstate,
+        "location": location,
+    }
+
+
+def _write_failure_diagnostics(output_dir: Path, diagnostics: dict[str, Any]) -> None:
+    """Persist only allowlisted diagnostic metadata; never serialize exception text."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "failure-diagnostics.json").write_text(
+        json.dumps(diagnostics, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _format_failure_diagnostics(diagnostics: dict[str, Any]) -> str:
+    location = diagnostics.get("location")
+    if isinstance(location, dict):
+        location_text = (
+            f"{location['file']}:{location['line']}:{location['function']}"
+        )
+    else:
+        location_text = "unavailable"
+    return (
+        f"phase={diagnostics['phase']} "
+        f"class={diagnostics['exception_class']} "
+        f"sqlstate={diagnostics['sqlstate'] or 'unavailable'} "
+        f"location={location_text}"
+    )
+
+
+def run() -> int:
+    """GitHub Actions entry point. Prints status and sanitized failure metadata only."""
+    phase = "event_payload"
+    output_dir = Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir())) / "pro-db-read"
+    try:
+        event_path = os.environ.get("GITHUB_EVENT_PATH")
+        if not event_path:
+            raise RequestError("GitHub event payload is unavailable")
+        event = json.loads(Path(event_path).read_text(encoding="utf-8"))
+        issue = event.get("issue") or {}
+
+        phase = "issue_authorization"
+        if issue.get("user", {}).get("login") != "Tinnery":
+            raise RequestError("request author is not authorized")
+        if not str(issue.get("title", "")).startswith("[db-read]"):
+            raise RequestError("issue is not a database read request")
+
+        phase = "request_envelope"
+        encrypted_request, result_public_key_b64 = parse_issue_body(issue.get("body") or "")
+        request_private_key = os.environ.get("DB_READER_REQUEST_PRIVATE_KEY", "")
+        if not request_private_key:
+            raise RequestError("database read request key secret is not configured")
+
+        phase = "request_key_validation"
+        assert_request_private_key_matches_repository(request_private_key)
+
+        phase = "request_decryption"
+        spec = decrypt_request(encrypted_request, request_private_key)
+
+        phase = "database_config"
+        raw_config = os.environ.get("PROPOSAL", "")
+        if not raw_config:
+            raise RequestError("existing PROPOSAL database connection secret is not configured")
+        config = parse_infra_config(raw_config)
+
+        with tempfile.TemporaryDirectory(prefix="101-db-reader-") as temp_dir:
+            phase = "stunnel_start"
+            stunnel = start_stunnel(config, Path(temp_dir))
+            try:
+                import psycopg
+
+                phase = "database_connect"
+                conn = psycopg.connect(
+                    host="127.0.0.1", port=15432,
+                    dbname=config["pg_db"], user=config["pg_user"],
+                    password=config["pg_password"], connect_timeout=10,
+                    autocommit=True, row_factory=dict_row,
+                    options="-c default_transaction_read_only=on",
+                )
+                try:
+                    phase = "readonly_role_audit"
+                    # Check actual database-role privileges before reading any business relation.
+                    assert_readonly_role(conn)
+
+                    phase = "readonly_query"
+                    result = read_table(conn, spec)
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        phase = "database_close"
+                        raise
+            finally:
+                try:
+                    stunnel.terminate()
+                    try:
+                        stunnel.wait(timeout=5)
+                    except Exception:
+                        stunnel.kill()
+                        stunnel.wait(timeout=5)
+                except Exception:
+                    phase = "stunnel_cleanup"
+                    raise
+
+        phase = "artifact_encryption"
+        _write_encrypted_output(result, result_public_key_b64, output_dir)
+        print("Encrypted database query artifact created successfully.")
+        return 0
+    except RequestError as exc:
+        diagnostics = _safe_failure_diagnostics(phase, exc)
+        _write_failure_diagnostics(output_dir, diagnostics)
+        print(
+            "DB_READ_REQUEST_ERROR: "
+            + _format_failure_diagnostics(diagnostics),
+            file=sys.stderr,
+        )
+        return 2
+    except Exception as exc:
+        # Never emit exception messages: they may contain SQL values or connection details.
+        diagnostics = _safe_failure_diagnostics(phase, exc)
+        _write_failure_diagnostics(output_dir, diagnostics)
+        print(
+            "DB_READ_ERROR: "
+            + _format_failure_diagnostics(diagnostics),
+            file=sys.stderr,
+        )
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(run())
+
+    GROUP BY stock_code, lower(btrim(period))
+),
+matched_slots AS (
+    SELECT
+        r.report_year,
+        r.period,
+        COALESCE(j.candidate_count, 0)::bigint AS ju_candidates,
+        COALESCE(j.dated_candidate_count, 0)::bigint AS ju_dated_candidates,
+        j.min_pub_date AS ju_pub_date,
+        COALESCE(c.candidate_count, 0)::bigint AS cninfo_candidates,
+        COALESCE(c.dated_candidate_count, 0)::bigint AS cninfo_dated_candidates,
+        c.min_pub_date AS cninfo_pub_date
+    FROM report_slots r
+    LEFT JOIN ju_candidates j
+      ON j.stock_code = r.stock_code
+     AND j.normalized_period = r.normalized_period
+    LEFT JOIN cninfo_candidates c
+      ON c.stock_code = r.stock_code
+     AND c.normalized_period = r.normalized_period
+)
+SELECT
+    report_year,
+    period,
+    COUNT(*)::bigint AS reconciled_slots,
+    COUNT(*) FILTER (WHERE ju_candidates > 0)::bigint AS ju_present_slots,
+    COUNT(*) FILTER (WHERE ju_candidates = 1)::bigint AS ju_single_candidate_slots,
+    COUNT(*) FILTER (WHERE ju_candidates > 1)::bigint AS ju_multi_candidate_slots,
+    COALESCE(SUM(GREATEST(ju_candidates - 1, 0)), 0)::bigint
+        AS ju_extra_candidate_rows,
+    COUNT(*) FILTER (WHERE ju_candidates > 0 AND ju_dated_candidates = 0)::bigint
+        AS ju_present_without_pub_date_slots,
+    COUNT(*) FILTER (WHERE cninfo_candidates > 0)::bigint AS cninfo_present_slots,
+    COUNT(*) FILTER (WHERE cninfo_candidates = 1)::bigint AS cninfo_single_candidate_slots,
+    COUNT(*) FILTER (WHERE cninfo_candidates > 1)::bigint AS cninfo_multi_candidate_slots,
+    COALESCE(SUM(GREATEST(cninfo_candidates - 1, 0)), 0)::bigint
+        AS cninfo_extra_candidate_rows,
+    COUNT(*) FILTER (WHERE cninfo_candidates > 0 AND cninfo_dated_candidates = 0)::bigint
+        AS cninfo_present_without_pub_date_slots,
+    COUNT(*) FILTER (WHERE ju_candidates > 0 AND cninfo_candidates > 0)::bigint
+        AS both_present_slots,
+    COUNT(*) FILTER (WHERE ju_candidates = 0 AND cninfo_candidates = 0)::bigint
+        AS both_missing_slots,
+    COUNT(*) FILTER (WHERE ju_candidates > 0 AND cninfo_candidates = 0)::bigint
+        AS ju_only_slots,
+    COUNT(*) FILTER (WHERE ju_candidates = 0 AND cninfo_candidates > 0)::bigint
+        AS cninfo_only_slots,
+    COUNT(*) FILTER (WHERE ju_candidates > 1 OR cninfo_candidates > 1)::bigint
+        AS any_multi_candidate_slots,
+    COUNT(*) FILTER (
+        WHERE ju_candidates = 1 AND cninfo_candidates = 1
+          AND ju_dated_candidates = 1 AND cninfo_dated_candidates = 1
+    )::bigint AS both_unique_dates_comparable,
+    COUNT(*) FILTER (
+        WHERE ju_candidates = 1 AND cninfo_candidates = 1
+          AND ju_dated_candidates = 1 AND cninfo_dated_candidates = 1
+          AND ju_pub_date = cninfo_pub_date
+    )::bigint AS both_unique_dates_equal,
+    COUNT(*) FILTER (
+        WHERE ju_candidates = 1 AND cninfo_candidates = 1
+          AND ju_dated_candidates = 1 AND cninfo_dated_candidates = 1
+          AND ju_pub_date <> cninfo_pub_date
+    )::bigint AS both_unique_dates_conflict,
+    COUNT(*) FILTER (
+        WHERE ju_candidates = 1 AND cninfo_candidates = 1
+          AND (ju_dated_candidates <> 1 OR cninfo_dated_candidates <> 1)
+    )::bigint AS both_unique_but_date_unavailable,
+    (SELECT COUNT(*)::bigint FROM ju.pub_date
+      WHERE lower(btrim(period)) !~ '^[0-9]{4}q[1-4]
+    """Read a bounded page plus database identity in a single READ ONLY transaction."""
+    with conn.transaction():
+        conn.execute("SET TRANSACTION READ ONLY")
+        statement_timeout = "60s" if spec.get("aggregates") else "15s"
+        conn.execute(f"SET LOCAL statement_timeout = '{statement_timeout}'")
+        conn.execute("SET LOCAL lock_timeout = '3s'")
+        conn.execute("SET LOCAL idle_in_transaction_session_timeout = '30s'")
+        captured_at = datetime.now(timezone.utc).isoformat()
+        database_identity = _database_identity(conn)
+        schema_inventory = (
+            _authorized_schema_inventory(conn)
+            if spec["include_schema_inventory"]
+            else None
+        )
+        schema_details = (
+            _authorized_schema_details(conn)
+            if spec["include_schema_details"]
+            else None
+        )
+        available_columns, primary_key = _relation_metadata(conn, spec["schema"], spec["table"])
+        statement, parameters = _build_select(spec, available_columns, primary_key)
+        rows = conn.execute(statement, parameters).fetchall()
+        normalized_rows = [{k: _json_value(v) for k, v in row.items()} for row in rows]
+
+    result = {
+        "schema_version": SCHEMA_VERSION,
+        "captured_at": captured_at,
+        "database_identity": database_identity,
+        "query": spec,
+        "row_count": len(normalized_rows),
+        "rows": normalized_rows,
+    }
+    if schema_inventory is not None:
+        result["schema_inventory"] = schema_inventory
+    if schema_details is not None:
+        result["schema_details"] = schema_details
+
+    encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(encoded) > MAX_RESULT_BYTES:
+        raise RequestError("query result exceeds the 4 MiB output limit; reduce columns or limit")
+    return result
+
+
+def _json_value(value: Any) -> Any:
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, (date, datetime, time)):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, UUID):
+        return str(value)
+    if isinstance(value, bytes):
+        return {"__bytes_base64__": base64.b64encode(value).decode("ascii")}
+    if isinstance(value, dict):
+        return {str(k): _json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_value(v) for v in value]
+    raise RequestError("query returned an unsupported data type")
+
+
+def _public_key_from_b64(public_key_b64: str):
+    public_key_pem = _b64decode(public_key_b64, "result_public_key_b64")
+    try:
+        key = load_pem_public_key(public_key_pem)
+    except Exception as exc:
+        raise RequestError("result public key is invalid") from exc
+    if not isinstance(key, rsa.RSAPublicKey) or key.key_size < 2048:
+        raise RequestError("result public key must be RSA 2048-bit or stronger")
+    return key
+
+
+def encrypt_result(result: dict[str, Any], result_public_key_b64: str) -> bytes:
+    """Encrypt JSON with AES-256-GCM and wrap the key with recipient RSA-OAEP."""
+    public_key = _public_key_from_b64(result_public_key_b64)
+    plaintext = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(plaintext) > MAX_RESULT_BYTES:
+        raise RequestError("query result exceeds the 4 MiB output limit")
+    data_key = secrets.token_bytes(32)
+    nonce = secrets.token_bytes(12)
+    ciphertext = AESGCM(data_key).encrypt(nonce, plaintext, AAD)
+    wrapped_key = public_key.encrypt(
+        data_key,
+        padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None),
+    )
+    envelope = {
+        "schema_version": ENVELOPE_SCHEMA_VERSION,
+        "algorithm": "RSA-OAEP-SHA256+AES-256-GCM",
+        "wrapped_key_b64": base64.b64encode(wrapped_key).decode("ascii"),
+        "nonce_b64": base64.b64encode(nonce).decode("ascii"),
+        "ciphertext_b64": base64.b64encode(ciphertext).decode("ascii"),
+    }
+    return json.dumps(envelope, separators=(",", ":")).encode("utf-8")
+
+
+def _write_encrypted_output(result: dict[str, Any], public_key_b64: str, output_dir: Path) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    encrypted = encrypt_result(result, public_key_b64)
+    encrypted_path = output_dir / "result.json.enc"
+    encrypted_path.write_bytes(encrypted)
+    manifest = {
+        "schema_version": "nooshare.db-read.artifact.v1",
+        "encrypted_file": encrypted_path.name,
+        "encrypted_size_bytes": len(encrypted),
+        "sha256": hashlib.sha256(encrypted).hexdigest(),
+    }
+    (output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+
+def _safe_failure_diagnostics(phase: str, exc: BaseException) -> dict[str, Any]:
+    """Return bounded failure metadata without exception messages or connection details."""
+    sqlstate = getattr(exc, "sqlstate", None)
+    if not isinstance(sqlstate, str) or not re.fullmatch(r"[0-9A-Z]{5}", sqlstate):
+        sqlstate = None
+
+    frames = traceback.extract_tb(exc.__traceback__) if exc.__traceback__ else []
+    location = None
+    if frames:
+        frame = frames[-1]
+        location = {
+            "file": Path(frame.filename).name,
+            "line": frame.lineno,
+            "function": frame.name,
+        }
+
+    return {
+        "schema_version": "nooshare.db-read.failure-diagnostics.v1",
+        "status": "FAIL",
+        "phase": phase,
+        "exception_class": type(exc).__name__,
+        "sqlstate": sqlstate,
+        "location": location,
+    }
+
+
+def _write_failure_diagnostics(output_dir: Path, diagnostics: dict[str, Any]) -> None:
+    """Persist only allowlisted diagnostic metadata; never serialize exception text."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "failure-diagnostics.json").write_text(
+        json.dumps(diagnostics, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _format_failure_diagnostics(diagnostics: dict[str, Any]) -> str:
+    location = diagnostics.get("location")
+    if isinstance(location, dict):
+        location_text = (
+            f"{location['file']}:{location['line']}:{location['function']}"
+        )
+    else:
+        location_text = "unavailable"
+    return (
+        f"phase={diagnostics['phase']} "
+        f"class={diagnostics['exception_class']} "
+        f"sqlstate={diagnostics['sqlstate'] or 'unavailable'} "
+        f"location={location_text}"
+    )
+
+
+def run() -> int:
+    """GitHub Actions entry point. Prints status and sanitized failure metadata only."""
+    phase = "event_payload"
+    output_dir = Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir())) / "pro-db-read"
+    try:
+        event_path = os.environ.get("GITHUB_EVENT_PATH")
+        if not event_path:
+            raise RequestError("GitHub event payload is unavailable")
+        event = json.loads(Path(event_path).read_text(encoding="utf-8"))
+        issue = event.get("issue") or {}
+
+        phase = "issue_authorization"
+        if issue.get("user", {}).get("login") != "Tinnery":
+            raise RequestError("request author is not authorized")
+        if not str(issue.get("title", "")).startswith("[db-read]"):
+            raise RequestError("issue is not a database read request")
+
+        phase = "request_envelope"
+        encrypted_request, result_public_key_b64 = parse_issue_body(issue.get("body") or "")
+        request_private_key = os.environ.get("DB_READER_REQUEST_PRIVATE_KEY", "")
+        if not request_private_key:
+            raise RequestError("database read request key secret is not configured")
+
+        phase = "request_key_validation"
+        assert_request_private_key_matches_repository(request_private_key)
+
+        phase = "request_decryption"
+        spec = decrypt_request(encrypted_request, request_private_key)
+
+        phase = "database_config"
+        raw_config = os.environ.get("PROPOSAL", "")
+        if not raw_config:
+            raise RequestError("existing PROPOSAL database connection secret is not configured")
+        config = parse_infra_config(raw_config)
+
+        with tempfile.TemporaryDirectory(prefix="101-db-reader-") as temp_dir:
+            phase = "stunnel_start"
+            stunnel = start_stunnel(config, Path(temp_dir))
+            try:
+                import psycopg
+
+                phase = "database_connect"
+                conn = psycopg.connect(
+                    host="127.0.0.1", port=15432,
+                    dbname=config["pg_db"], user=config["pg_user"],
+                    password=config["pg_password"], connect_timeout=10,
+                    autocommit=True, row_factory=dict_row,
+                    options="-c default_transaction_read_only=on",
+                )
+                try:
+                    phase = "readonly_role_audit"
+                    # Check actual database-role privileges before reading any business relation.
+                    assert_readonly_role(conn)
+
+                    phase = "readonly_query"
+                    result = read_table(conn, spec)
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        phase = "database_close"
+                        raise
+            finally:
+                try:
+                    stunnel.terminate()
+                    try:
+                        stunnel.wait(timeout=5)
+                    except Exception:
+                        stunnel.kill()
+                        stunnel.wait(timeout=5)
+                except Exception:
+                    phase = "stunnel_cleanup"
+                    raise
+
+        phase = "artifact_encryption"
+        _write_encrypted_output(result, result_public_key_b64, output_dir)
+        print("Encrypted database query artifact created successfully.")
+        return 0
+    except RequestError as exc:
+        diagnostics = _safe_failure_diagnostics(phase, exc)
+        _write_failure_diagnostics(output_dir, diagnostics)
+        print(
+            "DB_READ_REQUEST_ERROR: "
+            + _format_failure_diagnostics(diagnostics),
+            file=sys.stderr,
+        )
+        return 2
+    except Exception as exc:
+        # Never emit exception messages: they may contain SQL values or connection details.
+        diagnostics = _safe_failure_diagnostics(phase, exc)
+        _write_failure_diagnostics(output_dir, diagnostics)
+        print(
+            "DB_READ_ERROR: "
+            + _format_failure_diagnostics(diagnostics),
+            file=sys.stderr,
+        )
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(run())
+)
+        AS ju_invalid_period_rows,
+    (SELECT COUNT(*)::bigint FROM cninfo.pub_date
+      WHERE lower(btrim(period)) !~ '^[0-9]{4}q[1-4]
+    """Read a bounded page plus database identity in a single READ ONLY transaction."""
+    with conn.transaction():
+        conn.execute("SET TRANSACTION READ ONLY")
+        statement_timeout = "60s" if spec.get("aggregates") else "15s"
+        conn.execute(f"SET LOCAL statement_timeout = '{statement_timeout}'")
+        conn.execute("SET LOCAL lock_timeout = '3s'")
+        conn.execute("SET LOCAL idle_in_transaction_session_timeout = '30s'")
+        captured_at = datetime.now(timezone.utc).isoformat()
+        database_identity = _database_identity(conn)
+        schema_inventory = (
+            _authorized_schema_inventory(conn)
+            if spec["include_schema_inventory"]
+            else None
+        )
+        schema_details = (
+            _authorized_schema_details(conn)
+            if spec["include_schema_details"]
+            else None
+        )
+        available_columns, primary_key = _relation_metadata(conn, spec["schema"], spec["table"])
+        statement, parameters = _build_select(spec, available_columns, primary_key)
+        rows = conn.execute(statement, parameters).fetchall()
+        normalized_rows = [{k: _json_value(v) for k, v in row.items()} for row in rows]
+
+    result = {
+        "schema_version": SCHEMA_VERSION,
+        "captured_at": captured_at,
+        "database_identity": database_identity,
+        "query": spec,
+        "row_count": len(normalized_rows),
+        "rows": normalized_rows,
+    }
+    if schema_inventory is not None:
+        result["schema_inventory"] = schema_inventory
+    if schema_details is not None:
+        result["schema_details"] = schema_details
+
+    encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(encoded) > MAX_RESULT_BYTES:
+        raise RequestError("query result exceeds the 4 MiB output limit; reduce columns or limit")
+    return result
+
+
+def _json_value(value: Any) -> Any:
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, (date, datetime, time)):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, UUID):
+        return str(value)
+    if isinstance(value, bytes):
+        return {"__bytes_base64__": base64.b64encode(value).decode("ascii")}
+    if isinstance(value, dict):
+        return {str(k): _json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_value(v) for v in value]
+    raise RequestError("query returned an unsupported data type")
+
+
+def _public_key_from_b64(public_key_b64: str):
+    public_key_pem = _b64decode(public_key_b64, "result_public_key_b64")
+    try:
+        key = load_pem_public_key(public_key_pem)
+    except Exception as exc:
+        raise RequestError("result public key is invalid") from exc
+    if not isinstance(key, rsa.RSAPublicKey) or key.key_size < 2048:
+        raise RequestError("result public key must be RSA 2048-bit or stronger")
+    return key
+
+
+def encrypt_result(result: dict[str, Any], result_public_key_b64: str) -> bytes:
+    """Encrypt JSON with AES-256-GCM and wrap the key with recipient RSA-OAEP."""
+    public_key = _public_key_from_b64(result_public_key_b64)
+    plaintext = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(plaintext) > MAX_RESULT_BYTES:
+        raise RequestError("query result exceeds the 4 MiB output limit")
+    data_key = secrets.token_bytes(32)
+    nonce = secrets.token_bytes(12)
+    ciphertext = AESGCM(data_key).encrypt(nonce, plaintext, AAD)
+    wrapped_key = public_key.encrypt(
+        data_key,
+        padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None),
+    )
+    envelope = {
+        "schema_version": ENVELOPE_SCHEMA_VERSION,
+        "algorithm": "RSA-OAEP-SHA256+AES-256-GCM",
+        "wrapped_key_b64": base64.b64encode(wrapped_key).decode("ascii"),
+        "nonce_b64": base64.b64encode(nonce).decode("ascii"),
+        "ciphertext_b64": base64.b64encode(ciphertext).decode("ascii"),
+    }
+    return json.dumps(envelope, separators=(",", ":")).encode("utf-8")
+
+
+def _write_encrypted_output(result: dict[str, Any], public_key_b64: str, output_dir: Path) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    encrypted = encrypt_result(result, public_key_b64)
+    encrypted_path = output_dir / "result.json.enc"
+    encrypted_path.write_bytes(encrypted)
+    manifest = {
+        "schema_version": "nooshare.db-read.artifact.v1",
+        "encrypted_file": encrypted_path.name,
+        "encrypted_size_bytes": len(encrypted),
+        "sha256": hashlib.sha256(encrypted).hexdigest(),
+    }
+    (output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+
+def _safe_failure_diagnostics(phase: str, exc: BaseException) -> dict[str, Any]:
+    """Return bounded failure metadata without exception messages or connection details."""
+    sqlstate = getattr(exc, "sqlstate", None)
+    if not isinstance(sqlstate, str) or not re.fullmatch(r"[0-9A-Z]{5}", sqlstate):
+        sqlstate = None
+
+    frames = traceback.extract_tb(exc.__traceback__) if exc.__traceback__ else []
+    location = None
+    if frames:
+        frame = frames[-1]
+        location = {
+            "file": Path(frame.filename).name,
+            "line": frame.lineno,
+            "function": frame.name,
+        }
+
+    return {
+        "schema_version": "nooshare.db-read.failure-diagnostics.v1",
+        "status": "FAIL",
+        "phase": phase,
+        "exception_class": type(exc).__name__,
+        "sqlstate": sqlstate,
+        "location": location,
+    }
+
+
+def _write_failure_diagnostics(output_dir: Path, diagnostics: dict[str, Any]) -> None:
+    """Persist only allowlisted diagnostic metadata; never serialize exception text."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "failure-diagnostics.json").write_text(
+        json.dumps(diagnostics, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _format_failure_diagnostics(diagnostics: dict[str, Any]) -> str:
+    location = diagnostics.get("location")
+    if isinstance(location, dict):
+        location_text = (
+            f"{location['file']}:{location['line']}:{location['function']}"
+        )
+    else:
+        location_text = "unavailable"
+    return (
+        f"phase={diagnostics['phase']} "
+        f"class={diagnostics['exception_class']} "
+        f"sqlstate={diagnostics['sqlstate'] or 'unavailable'} "
+        f"location={location_text}"
+    )
+
+
+def run() -> int:
+    """GitHub Actions entry point. Prints status and sanitized failure metadata only."""
+    phase = "event_payload"
+    output_dir = Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir())) / "pro-db-read"
+    try:
+        event_path = os.environ.get("GITHUB_EVENT_PATH")
+        if not event_path:
+            raise RequestError("GitHub event payload is unavailable")
+        event = json.loads(Path(event_path).read_text(encoding="utf-8"))
+        issue = event.get("issue") or {}
+
+        phase = "issue_authorization"
+        if issue.get("user", {}).get("login") != "Tinnery":
+            raise RequestError("request author is not authorized")
+        if not str(issue.get("title", "")).startswith("[db-read]"):
+            raise RequestError("issue is not a database read request")
+
+        phase = "request_envelope"
+        encrypted_request, result_public_key_b64 = parse_issue_body(issue.get("body") or "")
+        request_private_key = os.environ.get("DB_READER_REQUEST_PRIVATE_KEY", "")
+        if not request_private_key:
+            raise RequestError("database read request key secret is not configured")
+
+        phase = "request_key_validation"
+        assert_request_private_key_matches_repository(request_private_key)
+
+        phase = "request_decryption"
+        spec = decrypt_request(encrypted_request, request_private_key)
+
+        phase = "database_config"
+        raw_config = os.environ.get("PROPOSAL", "")
+        if not raw_config:
+            raise RequestError("existing PROPOSAL database connection secret is not configured")
+        config = parse_infra_config(raw_config)
+
+        with tempfile.TemporaryDirectory(prefix="101-db-reader-") as temp_dir:
+            phase = "stunnel_start"
+            stunnel = start_stunnel(config, Path(temp_dir))
+            try:
+                import psycopg
+
+                phase = "database_connect"
+                conn = psycopg.connect(
+                    host="127.0.0.1", port=15432,
+                    dbname=config["pg_db"], user=config["pg_user"],
+                    password=config["pg_password"], connect_timeout=10,
+                    autocommit=True, row_factory=dict_row,
+                    options="-c default_transaction_read_only=on",
+                )
+                try:
+                    phase = "readonly_role_audit"
+                    # Check actual database-role privileges before reading any business relation.
+                    assert_readonly_role(conn)
+
+                    phase = "readonly_query"
+                    result = read_table(conn, spec)
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        phase = "database_close"
+                        raise
+            finally:
+                try:
+                    stunnel.terminate()
+                    try:
+                        stunnel.wait(timeout=5)
+                    except Exception:
+                        stunnel.kill()
+                        stunnel.wait(timeout=5)
+                except Exception:
+                    phase = "stunnel_cleanup"
+                    raise
+
+        phase = "artifact_encryption"
+        _write_encrypted_output(result, result_public_key_b64, output_dir)
+        print("Encrypted database query artifact created successfully.")
+        return 0
+    except RequestError as exc:
+        diagnostics = _safe_failure_diagnostics(phase, exc)
+        _write_failure_diagnostics(output_dir, diagnostics)
+        print(
+            "DB_READ_REQUEST_ERROR: "
+            + _format_failure_diagnostics(diagnostics),
+            file=sys.stderr,
+        )
+        return 2
+    except Exception as exc:
+        # Never emit exception messages: they may contain SQL values or connection details.
+        diagnostics = _safe_failure_diagnostics(phase, exc)
+        _write_failure_diagnostics(output_dir, diagnostics)
+        print(
+            "DB_READ_ERROR: "
+            + _format_failure_diagnostics(diagnostics),
+            file=sys.stderr,
+        )
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(run())
+)
+        AS cninfo_invalid_period_rows
+FROM matched_slots
+GROUP BY report_year, period
+ORDER BY report_year, period
+"""
+
+def read_table(conn, spec: dict[str, Any]) -> dict[str, Any]:
+    """Read a bounded page or one fixed aggregate audit in a READ ONLY transaction."""
+    with conn.transaction():
+        conn.execute("SET TRANSACTION READ ONLY")
+        statement_timeout = (
+            "60s"
+            if spec.get("aggregates") or spec["include_annual_report_pit_reconciliation"]
+            else "15s"
+        )
+        conn.execute(f"SET LOCAL statement_timeout = '{statement_timeout}'")
+        conn.execute("SET LOCAL lock_timeout = '3s'")
+        conn.execute("SET LOCAL idle_in_transaction_session_timeout = '30s'")
+        captured_at = datetime.now(timezone.utc).isoformat()
+        database_identity = _database_identity(conn)
+        schema_inventory = (
+            _authorized_schema_inventory(conn)
+            if spec["include_schema_inventory"]
+            else None
+        )
+        schema_details = (
+            _authorized_schema_details(conn)
+            if spec["include_schema_details"]
+            else None
+        )
+        if spec["include_annual_report_pit_reconciliation"]:
+            rows = conn.execute(ANNUAL_REPORT_PIT_RECONCILIATION_SQL).fetchall()
+        else:
+            available_columns, primary_key = _relation_metadata(
+                conn, spec["schema"], spec["table"]
+            )
+            statement, parameters = _build_select(spec, available_columns, primary_key)
+            rows = conn.execute(statement, parameters).fetchall()
+        normalized_rows = [{k: _json_value(v) for k, v in row.items()} for row in rows]
+
+    result = {
+        "schema_version": SCHEMA_VERSION,
+        "captured_at": captured_at,
+        "database_identity": database_identity,
+        "query": spec,
+        "row_count": len(normalized_rows),
+        "rows": normalized_rows,
+    }
+    if schema_inventory is not None:
+        result["schema_inventory"] = schema_inventory
+    if schema_details is not None:
+        result["schema_details"] = schema_details
+
+    encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(encoded) > MAX_RESULT_BYTES:
+        raise RequestError("query result exceeds the 4 MiB output limit; reduce columns or limit")
+    return result
 
 def _json_value(value: Any) -> Any:
     if value is None or isinstance(value, (str, int, float, bool)):
