@@ -11,6 +11,8 @@ on:
       - '.github/scripts/test_probe.py'
       - '.github/scripts/db_reader.py'
       - '.github/scripts/test_db_reader.py'
+      - '.github/scripts/rustfs_object_get.py'
+      - '.github/scripts/test_rustfs_object_get.py'
       - '.github/scripts/db_reader_request_public.pem'
   pull_request:
     branches: [main]
@@ -21,10 +23,30 @@ on:
       - '.github/scripts/test_probe.py'
       - '.github/scripts/db_reader.py'
       - '.github/scripts/test_db_reader.py'
+      - '.github/scripts/rustfs_object_get.py'
+      - '.github/scripts/test_rustfs_object_get.py'
       - '.github/scripts/db_reader_request_public.pem'
 
-  # Manual trigger: connect to Pro PostgreSQL and collect snapshot
+  # Manual trigger: run exactly one selected Pro infrastructure probe.
   workflow_dispatch:
+    inputs:
+      probe_target:
+        description: "Select one read-only probe; RustFS is the default for this task."
+        required: true
+        default: rustfs-object
+        type: choice
+        options:
+          - rustfs-object
+          - postgres
+      rustfs_object_key:
+        description: "Exact Object Key in ju-data (default follows the source filename)."
+        required: true
+        default: sklearn_data.dat
+        type: string
+      artifact_recipient_public_key_b64:
+        description: "RustFS only: reuse result_public_key_b64 from a [db-read] issue whose matching private key you retain; Base64 PEM RSA 2048+."
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -63,15 +85,15 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install --quiet 'psycopg[binary]>=3.2' 'cryptography>=43' pytest
+          pip install --quiet 'psycopg[binary]>=3.2' 'cryptography>=43' 'boto3>=1.35' pytest
 
       - name: Run probe and database reader unit tests
         run: |
-          python -m pytest .github/scripts/test_probe.py .github/scripts/test_db_reader.py -v
+          python -m pytest .github/scripts/test_probe.py .github/scripts/test_db_reader.py .github/scripts/test_rustfs_object_get.py -v
 
   # Database probe: only run on manual trigger from protected branch
   probe:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.probe_target == 'postgres'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: dev-infrastructure
@@ -100,5 +122,41 @@ jobs:
         with:
           name: pro-db-inventory-${{ github.run_id }}
           path: ${{ runner.temp }}/pro-evidence/*
+          if-no-files-found: warn
+          retention-days: 1
+ 
+  # Single-object RustFS retrieval. This job never lists a bucket or writes to RustFS.
+  rustfs-object:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.probe_target == 'rustfs-object'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: dev-infrastructure
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install stunnel client
+        run: |
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::ForceIPv4=true update -qq
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::ForceIPv4=true install -y -qq stunnel4
+          python -m pip install --quiet 'boto3>=1.35' 'cryptography>=43'
+
+      - name: Get exactly one object from ju-data
+        env:
+          PROPOSAL: ${{ secrets.PROPOSAL }}
+          RUSTFS_OBJECT_KEY: ${{ inputs.rustfs_object_key }}
+          RUSTFS_ARTIFACT_PUBLIC_KEY_B64: ${{ inputs.artifact_recipient_public_key_b64 }}
+          RUNNER_TEMP: ${{ runner.temp }}
+        run: python .github/scripts/rustfs_object_get.py
+
+      - name: Upload encrypted object and sanitized manifest
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustfs-ju-data-object-${{ github.run_id }}
+          path: ${{ runner.temp }}/rustfs-object/*
           if-no-files-found: warn
           retention-days: 1
