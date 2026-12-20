@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
 from pathlib import Path
 
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 import rustfs_object_get as probe
 
@@ -133,3 +137,58 @@ def test_sanitized_failure_omits_exception_message_and_secret():
     assert "failure containing" not in serialized
     assert diagnostic["status"] == "FAIL"
     assert diagnostic["writes_to_rustfs"] is False
+
+def test_load_recipient_public_key_requires_valid_rsa_key():
+    with pytest.raises(probe.ProbeError, match="recipient_public_key_missing"):
+        probe.load_recipient_public_key("")
+
+    with pytest.raises(probe.ProbeError, match="recipient_public_key_invalid"):
+        probe.load_recipient_public_key("not-base64!")
+
+
+def test_encrypt_artifact_uploads_only_authenticated_ciphertext(tmp_path: Path):
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public_key = private_key.public_key()
+    pem = public_key.public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    encoded_public_key = base64.b64encode(pem).decode("ascii")
+    loaded_public_key, fingerprint = probe.load_recipient_public_key(encoded_public_key)
+
+    plaintext = b"private RustFS object bytes"
+    plaintext_path = tmp_path / "private-work" / "sklearn_data.dat"
+    plaintext_path.parent.mkdir(parents=True)
+    plaintext_path.write_bytes(plaintext)
+    artifact_dir = tmp_path / "public-artifact"
+
+    metadata = probe.encrypt_artifact(
+        plaintext_path,
+        artifact_dir,
+        loaded_public_key,
+        fingerprint,
+    )
+
+    ciphertext_path = artifact_dir / metadata["artifact_file"]
+    ciphertext = ciphertext_path.read_bytes()
+    encryption = metadata["encryption"]
+    wrapped_key = base64.b64decode(encryption["wrapped_data_key_b64"])
+    nonce = base64.b64decode(encryption["nonce_b64"])
+    aad = base64.b64decode(encryption["aad_b64"])
+    data_key = private_key.decrypt(
+        wrapped_key,
+        padding.OAEP(
+            mgf=padding.MGF1(algorithm=probe.hashes.SHA256()),
+            algorithm=probe.hashes.SHA256(),
+            label=None,
+        ),
+    )
+    assert AESGCM(data_key).decrypt(nonce, ciphertext, aad) == plaintext
+    assert metadata["plaintext_uploaded"] is False
+    assert metadata["encrypted_sha256"] == hashlib.sha256(ciphertext).hexdigest()
+    assert fingerprint == encryption["recipient_public_key_sha256"]
+    assert sorted(path.name for path in artifact_dir.iterdir()) == [
+        "sklearn_data.dat.aesgcm"
+    ]
+    assert plaintext not in ciphertext
+
