@@ -49,7 +49,7 @@ MAX_INVENTORY_COLUMNS = 8000
 MAX_INVENTORY_CONSTRAINTS = 3000
 MAX_INVENTORY_INDEXES = 3000
 MAX_INVENTORY_TRIGGERS = 1000
-AUTHORIZED_SCHEMA_INVENTORY = ("market", "strategy_lab", "backtest", "tong")
+AUTHORIZED_SCHEMA_INVENTORY = ("iwen", "annual_semi", "extraction", "research", "ju", "cninfo", "market", "strategy_lab", "backtest", "tong")
 IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
 SYSTEM_SCHEMAS = {"pg_catalog", "information_schema"}
 ALLOWED_RELKINDS = {"r", "p", "m"}  # table, partitioned table, materialized view
@@ -589,7 +589,7 @@ def _database_identity(conn) -> dict[str, Any]:
 
 
 def _authorized_schema_inventory(conn) -> dict[str, Any]:
-    """Return bounded table/column metadata for Warehouse-authorized schemas only."""
+    """Return bounded table/column metadata for the fixed read-only audit allowlist."""
     rows = conn.execute(
         """
         SELECT
@@ -647,7 +647,7 @@ def _authorized_schema_inventory(conn) -> dict[str, Any]:
 
 
 def _authorized_schema_details(conn) -> dict[str, Any]:
-    """Return bounded pg_catalog structure metadata for Warehouse-authorized schemas.
+    """Return bounded pg_catalog structure metadata for the fixed read-only audit allowlist.
 
     This deliberately returns no business rows and accepts no caller-supplied SQL,
     relation names, expressions, or schema list. Estimated rows come from
