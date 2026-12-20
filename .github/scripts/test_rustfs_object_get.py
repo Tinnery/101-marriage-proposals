@@ -14,6 +14,12 @@ class FakeBody(io.BytesIO):
     def __init__(self, payload: bytes):
         super().__init__(payload)
         self.closed_by_probe = False
+        self.bytes_read = 0
+
+    def read(self, size=-1):
+        chunk = super().read(size)
+        self.bytes_read += len(chunk)
+        return chunk
 
     def close(self):
         self.closed_by_probe = True
@@ -112,7 +118,7 @@ def test_download_rejects_oversized_content_before_reading(tmp_path: Path, monke
     with pytest.raises(probe.ProbeError, match="object_exceeds_size_limit"):
         probe.download_one_object(client, "sklearn_data.dat", tmp_path)
     assert client.body.closed_by_probe is True
-    assert client.body.tell() == 0
+    assert client.body.bytes_read == 0
     assert not (tmp_path / "sklearn_data.dat").exists()
 
 
