@@ -44,7 +44,7 @@ on:
         default: sklearn_data.dat
         type: string
       artifact_recipient_public_key_b64:
-        description: "RustFS only: base64-encoded PEM RSA public key (minimum 2048 bits); matching private key stays with the recipient."
+        description: "RustFS only: reuse result_public_key_b64 from a [db-read] issue whose matching private key you retain; Base64 PEM RSA 2048+."
         required: false
         type: string
 
