@@ -33,7 +33,7 @@ cd .github/scripts && python -m pytest test_probe.py test_db_reader.py test_matr
 - PostgreSQL 凭据只能从现有 GitHub Environment Secret `PROPOSAL` 注入，不得硬编码；解密私钥使用独立 Secret `DB_READER_REQUEST_PRIVATE_KEY`。
 - 数据库读取复用现有 GitHub Environment Secret `PROPOSAL` 和其中配置的 `ci` 登录角色；不得重复维护 `DB_READER_PROPOSAL` Secret。
 - 只读读取路径必须以连接级 `default_transaction_read_only=on` 和每个查询事务的 `SET TRANSACTION READ ONLY` 为执行边界。角色审计仍拒绝 superuser、建库/建角色、Schema/表写入及提权等不适合该读取路径的能力；**单独拥有 Sequence 的 `USAGE` / `UPDATE` 权限不再阻断普通白名单 SELECT**，只作为审计事实保留。查询仍须通过 SQL 构造、对象/列白名单、行数/字节数与超时限制。
-- 每份加密只读结果必须在密文内记录实际 `current_database()`、数据库角色、PostgreSQL 版本/版本号和 UTC `captured_at`；可选 Schema inventory 只枚举 Warehouse 获准的 `market`、`strategy_lab`、`backtest`、`tong` 表及列，不读取业务行。没有与预期数据库名匹配的 `database_identity`，不得把查询结果当作指定数据库的现场证据。
+- 每份加密只读结果必须在密文内记录实际 `current_database()`、数据库角色、PostgreSQL 版本/版本号和 UTC `captured_at`；可选 Schema inventory 只枚举固定元数据白名单 `iwen`、`annual_semi`、`extraction`、`research`、`ju`、`cninfo`、`market`、`strategy_lab`、`backtest`、`tong`，仅返回结构元数据和估算行数，不读取业务行。该白名单仅是本读取通道的元数据可见范围，不代表 Warehouse DDL 所有权，也不授权读取表业务记录。没有与预期数据库名匹配的 `database_identity`，不得把查询结果当作指定数据库的现场证据。
 - 不得把“只读查询可用”解释为 `ci` 是全局角色级只读账号；Sequence 授权只在非只读事务或写入工作负载下有意义。
 - 不得在日志、终端输出、测试报告和提交中泄露凭据、连接信息或业务记录。
 - 数据库访问必须设置连接级只读，并在每个事务执行 `SET TRANSACTION READ ONLY`。
