@@ -125,7 +125,7 @@ def test_read_table_includes_database_identity_and_authorized_schema_inventory(m
         },
     )
     inventory = {
-        "schemas": ["market", "strategy_lab", "backtest", "tong"],
+        "schemas": ["iwen", "annual_semi", "extraction", "research", "ju", "cninfo", "market", "strategy_lab", "backtest", "tong"],
         "table_count": 43,
         "column_count": 400,
         "tables": [{"schema": "market", "table": "listing", "columns": [{"name": "listing_id"}]}],
@@ -245,7 +245,7 @@ def test_read_table_includes_schema_details_only_when_explicit(monkeypatch):
         lambda *_args: ({"listing_id"}, ["listing_id"]),
     )
     details = {
-        "schemas": ["market", "strategy_lab", "backtest", "tong"],
+        "schemas": ["iwen", "annual_semi", "extraction", "research", "ju", "cninfo", "market", "strategy_lab", "backtest", "tong"],
         "table_count": 1,
         "constraint_count": 0,
         "index_count": 1,
@@ -801,3 +801,20 @@ def test_failure_diagnostics_reject_non_sqlstate_values():
     assert diagnostics["phase"] == "readonly_query"
     assert "secret" not in json.dumps(diagnostics)
 
+
+
+def test_schema_inventory_allowlist_is_fixed_to_phase0_audit_scope():
+    from db_reader import AUTHORIZED_SCHEMA_INVENTORY
+
+    assert AUTHORIZED_SCHEMA_INVENTORY == (
+        "iwen",
+        "annual_semi",
+        "extraction",
+        "research",
+        "ju",
+        "cninfo",
+        "market",
+        "strategy_lab",
+        "backtest",
+        "tong",
+    )
