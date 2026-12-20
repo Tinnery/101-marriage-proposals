@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -17,6 +18,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 BUCKET = "ju-data"
 S3_LOCAL_PORT = 15500
@@ -306,7 +311,8 @@ def download_one_object(client: Any, object_key: str, output_dir: Path) -> dict[
             "writes_to_rustfs": False,
             "content_length_header": content_length,
             **hashes,
-            "artifact_file": target.name,
+            "plaintext_file_name": target.name,
+            "_local_path": str(target),
             "reference": REFERENCE,
             "captured_at": utc_now(),
         }
@@ -316,6 +322,71 @@ def download_one_object(client: Any, object_key: str, output_dir: Path) -> dict[
         raise
     finally:
         body.close()
+
+
+def load_recipient_public_key(encoded: str):
+    """Load a user-supplied RSA public key; the matching private key stays local."""
+    if not isinstance(encoded, str) or not encoded.strip():
+        raise ProbeError("recipient_public_key_missing")
+    if len(encoded) > 16_384:
+        raise ProbeError("recipient_public_key_too_large")
+    try:
+        pem = base64.b64decode(encoded, validate=True)
+        public_key = serialization.load_pem_public_key(pem)
+    except (ValueError, TypeError) as exc:
+        raise ProbeError("recipient_public_key_invalid") from exc
+
+    if not isinstance(public_key, rsa.RSAPublicKey) or public_key.key_size < 2048:
+        raise ProbeError("recipient_public_key_unsupported")
+    public_der = public_key.public_bytes(
+        encoding=serialization.Encoding.DER,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    fingerprint = hashlib.sha256(public_der).hexdigest()
+    return public_key, fingerprint
+
+
+def encrypt_artifact(
+    plaintext_path: Path,
+    artifact_dir: Path,
+    recipient_public_key: rsa.RSAPublicKey,
+    recipient_fingerprint: str,
+) -> dict[str, Any]:
+    """Encrypt the downloaded bytes; only ciphertext is eligible for upload."""
+    plaintext = plaintext_path.read_bytes()
+    if not plaintext or len(plaintext) > MAX_OBJECT_BYTES:
+        raise ProbeError("plaintext_size_out_of_bounds")
+
+    data_key = os.urandom(32)
+    nonce = os.urandom(12)
+    aad = b"nooshare.rustfs.single-object.v1"
+    ciphertext = AESGCM(data_key).encrypt(nonce, plaintext, aad)
+    wrapped_key = recipient_public_key.encrypt(
+        data_key,
+        padding.OAEP(
+            mgf=padding.MGF1(algorithm=hashes.SHA256()),
+            algorithm=hashes.SHA256(),
+            label=None,
+        ),
+    )
+
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    artifact_path = artifact_dir / "sklearn_data.dat.aesgcm"
+    artifact_path.write_bytes(ciphertext)
+    return {
+        "artifact_file": artifact_path.name,
+        "encrypted_size_bytes": len(ciphertext),
+        "encrypted_sha256": hashlib.sha256(ciphertext).hexdigest(),
+        "encryption": {
+            "content_algorithm": "AES-256-GCM",
+            "key_wrap_algorithm": "RSA-OAEP-SHA256",
+            "nonce_b64": base64.b64encode(nonce).decode("ascii"),
+            "wrapped_data_key_b64": base64.b64encode(wrapped_key).decode("ascii"),
+            "aad_b64": base64.b64encode(aad).decode("ascii"),
+            "recipient_public_key_sha256": recipient_fingerprint,
+        },
+        "plaintext_uploaded": False,
+    }
 
 
 def sanitized_failure(exc: Exception, phase: str, object_key: str) -> dict[str, Any]:
@@ -359,14 +430,20 @@ def sanitized_failure(exc: Exception, phase: str, object_key: str) -> dict[str, 
 
 
 def main() -> int:
-    output_dir = Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir())) / "rustfs-object"
-    output_dir.mkdir(parents=True, exist_ok=True)
+    runner_temp = Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir()))
+    artifact_dir = runner_temp / "rustfs-object"
+    plaintext_dir = runner_temp / "rustfs-work"
+    artifact_dir.mkdir(parents=True, exist_ok=True)
     object_key = os.environ.get("RUSTFS_OBJECT_KEY", DEFAULT_OBJECT_KEY)
     phase = "object_key_validation"
     process: subprocess.Popen[bytes] | None = None
 
     try:
         object_key = validate_object_key(object_key)
+        phase = "recipient_key_validation"
+        recipient_public_key, recipient_fingerprint = load_recipient_public_key(
+            os.environ.get("RUSTFS_ARTIFACT_PUBLIC_KEY_B64", "")
+        )
         phase = "proposal_config_validation"
         config = load_probe_config()
         phase = "stunnel_start"
@@ -376,30 +453,43 @@ def main() -> int:
                 phase = "s3_client_creation"
                 client = create_s3_client(config)
                 phase = "get_object"
-                metadata = download_one_object(client, object_key, output_dir)
-                phase = "completed"
+                metadata = download_one_object(client, object_key, plaintext_dir)
             finally:
                 terminate_stunnel(process)
                 process = None
 
+        phase = "encrypt_artifact"
+        plaintext_path = Path(metadata.pop("_local_path"))
+        metadata.pop("plaintext_file_name", None)
+        encryption_metadata = encrypt_artifact(
+            plaintext_path,
+            artifact_dir,
+            recipient_public_key,
+            recipient_fingerprint,
+        )
+        plaintext_path.unlink(missing_ok=True)
+
         result = {
             "schema_version": "rustfs-single-object-get.v1",
             "status": "PASS",
-            "phase": phase,
+            "phase": "completed",
             **metadata,
+            **encryption_metadata,
         }
-        write_json(output_dir / "manifest.json", result)
+        write_json(artifact_dir / "manifest.json", result)
         print(
             "RUSTFS_OBJECT_GET=PASS "
             f"bytes={metadata['size_bytes']} "
             f"sha256={metadata['sha256']} "
-            f"git_blob_match={str(metadata['matches_reference_git_blob']).lower()}"
+            f"encrypted_sha256={encryption_metadata['encrypted_sha256']} "
+            f"git_blob_match={str(metadata['matches_reference_git_blob']).lower()} "
+            "plaintext_uploaded=false"
         )
         return 0
     except Exception as exc:  # noqa: BLE001 - only sanitized fields are emitted
         result = sanitized_failure(exc, phase, object_key)
         try:
-            write_json(output_dir / "manifest.json", result)
+            write_json(artifact_dir / "manifest.json", result)
         except Exception:
             pass
         print(
@@ -414,6 +504,7 @@ def main() -> int:
     finally:
         if process is not None:
             terminate_stunnel(process)
+        shutil.rmtree(plaintext_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":
