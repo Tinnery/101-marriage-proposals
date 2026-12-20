@@ -16,6 +16,7 @@ import re
 import secrets
 import sys
 import tempfile
+import traceback
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -887,34 +888,99 @@ def _write_encrypted_output(result: dict[str, Any], public_key_b64: str, output_
     (output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
 
+def _safe_failure_diagnostics(phase: str, exc: BaseException) -> dict[str, Any]:
+    """Return bounded failure metadata without exception messages or connection details."""
+    sqlstate = getattr(exc, "sqlstate", None)
+    if not isinstance(sqlstate, str) or not re.fullmatch(r"[0-9A-Z]{5}", sqlstate):
+        sqlstate = None
+
+    frames = traceback.extract_tb(exc.__traceback__) if exc.__traceback__ else []
+    location = None
+    if frames:
+        frame = frames[-1]
+        location = {
+            "file": Path(frame.filename).name,
+            "line": frame.lineno,
+            "function": frame.name,
+        }
+
+    return {
+        "schema_version": "nooshare.db-read.failure-diagnostics.v1",
+        "status": "FAIL",
+        "phase": phase,
+        "exception_class": type(exc).__name__,
+        "sqlstate": sqlstate,
+        "location": location,
+    }
+
+
+def _write_failure_diagnostics(output_dir: Path, diagnostics: dict[str, Any]) -> None:
+    """Persist only allowlisted diagnostic metadata; never serialize exception text."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "failure-diagnostics.json").write_text(
+        json.dumps(diagnostics, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _format_failure_diagnostics(diagnostics: dict[str, Any]) -> str:
+    location = diagnostics.get("location")
+    if isinstance(location, dict):
+        location_text = (
+            f"{location['file']}:{location['line']}:{location['function']}"
+        )
+    else:
+        location_text = "unavailable"
+    return (
+        f"phase={diagnostics['phase']} "
+        f"class={diagnostics['exception_class']} "
+        f"sqlstate={diagnostics['sqlstate'] or 'unavailable'} "
+        f"location={location_text}"
+    )
+
+
 def run() -> int:
-    """GitHub Actions entry point. Prints status only, never business data."""
+    """GitHub Actions entry point. Prints status and sanitized failure metadata only."""
+    phase = "event_payload"
+    output_dir = Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir())) / "pro-db-read"
     try:
         event_path = os.environ.get("GITHUB_EVENT_PATH")
         if not event_path:
             raise RequestError("GitHub event payload is unavailable")
         event = json.loads(Path(event_path).read_text(encoding="utf-8"))
         issue = event.get("issue") or {}
+
+        phase = "issue_authorization"
         if issue.get("user", {}).get("login") != "Tinnery":
             raise RequestError("request author is not authorized")
         if not str(issue.get("title", "")).startswith("[db-read]"):
             raise RequestError("issue is not a database read request")
+
+        phase = "request_envelope"
         encrypted_request, result_public_key_b64 = parse_issue_body(issue.get("body") or "")
         request_private_key = os.environ.get("DB_READER_REQUEST_PRIVATE_KEY", "")
         if not request_private_key:
             raise RequestError("database read request key secret is not configured")
+
+        phase = "request_key_validation"
         assert_request_private_key_matches_repository(request_private_key)
+
+        phase = "request_decryption"
         spec = decrypt_request(encrypted_request, request_private_key)
 
+        phase = "database_config"
         raw_config = os.environ.get("PROPOSAL", "")
         if not raw_config:
             raise RequestError("existing PROPOSAL database connection secret is not configured")
         config = parse_infra_config(raw_config)
 
         with tempfile.TemporaryDirectory(prefix="101-db-reader-") as temp_dir:
+            phase = "stunnel_start"
             stunnel = start_stunnel(config, Path(temp_dir))
             try:
                 import psycopg
+
+                phase = "database_connect"
                 conn = psycopg.connect(
                     host="127.0.0.1", port=15432,
                     dbname=config["pg_db"], user=config["pg_user"],
@@ -923,28 +989,52 @@ def run() -> int:
                     options="-c default_transaction_read_only=on",
                 )
                 try:
+                    phase = "readonly_role_audit"
                     # Check actual database-role privileges before reading any business relation.
                     assert_readonly_role(conn)
+
+                    phase = "readonly_query"
                     result = read_table(conn, spec)
                 finally:
-                    conn.close()
+                    try:
+                        conn.close()
+                    except Exception:
+                        phase = "database_close"
+                        raise
             finally:
-                stunnel.terminate()
                 try:
-                    stunnel.wait(timeout=5)
+                    stunnel.terminate()
+                    try:
+                        stunnel.wait(timeout=5)
+                    except Exception:
+                        stunnel.kill()
+                        stunnel.wait(timeout=5)
                 except Exception:
-                    stunnel.kill()
+                    phase = "stunnel_cleanup"
+                    raise
 
-        output_dir = Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir())) / "pro-db-read"
+        phase = "artifact_encryption"
         _write_encrypted_output(result, result_public_key_b64, output_dir)
         print("Encrypted database query artifact created successfully.")
         return 0
     except RequestError as exc:
-        print(f"DB_READ_REQUEST_ERROR: {exc}", file=sys.stderr)
+        diagnostics = _safe_failure_diagnostics(phase, exc)
+        _write_failure_diagnostics(output_dir, diagnostics)
+        print(
+            "DB_READ_REQUEST_ERROR: "
+            + _format_failure_diagnostics(diagnostics),
+            file=sys.stderr,
+        )
         return 2
     except Exception as exc:
-        # Exception messages may contain SQL values or connection information.
-        print(f"DB_READ_ERROR: {type(exc).__name__}", file=sys.stderr)
+        # Never emit exception messages: they may contain SQL values or connection details.
+        diagnostics = _safe_failure_diagnostics(phase, exc)
+        _write_failure_diagnostics(output_dir, diagnostics)
+        print(
+            "DB_READ_ERROR: "
+            + _format_failure_diagnostics(diagnostics),
+            file=sys.stderr,
+        )
         return 1
 
 

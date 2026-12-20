@@ -24,6 +24,7 @@ from db_reader import (
     _build_select,
     _authorized_schema_details,
     _json_value,
+    _safe_failure_diagnostics,
     decrypt_request,
     encrypt_request_for_public_key,
     encrypt_result,
@@ -762,3 +763,41 @@ def test_request_private_key_accepts_single_line_base64(request_keypair):
     raw_key = load_request_private_key(private_pem)
     encoded_key = load_request_private_key(encoded)
     assert raw_key.private_numbers() == encoded_key.private_numbers()
+
+def test_failure_diagnostics_include_phase_sqlstate_and_callsite_without_exception_text():
+    class FakeOperationalError(Exception):
+        sqlstate = "08006"
+
+    try:
+        raise FakeOperationalError("password=must-not-appear host=db.internal")
+    except FakeOperationalError as exc:
+        diagnostics = _safe_failure_diagnostics("database_connect", exc)
+
+    assert diagnostics["schema_version"] == "nooshare.db-read.failure-diagnostics.v1"
+    assert diagnostics["status"] == "FAIL"
+    assert diagnostics["phase"] == "database_connect"
+    assert diagnostics["exception_class"] == "FakeOperationalError"
+    assert diagnostics["sqlstate"] == "08006"
+    assert diagnostics["location"]["file"] == "test_db_reader.py"
+    assert diagnostics["location"]["function"] == (
+        "test_failure_diagnostics_include_phase_sqlstate_and_callsite_without_exception_text"
+    )
+    serialized = json.dumps(diagnostics)
+    assert "must-not-appear" not in serialized
+    assert "db.internal" not in serialized
+    assert "password" not in serialized
+
+
+def test_failure_diagnostics_reject_non_sqlstate_values():
+    class UnsafeSqlstateError(Exception):
+        sqlstate = "password=secret"
+
+    try:
+        raise UnsafeSqlstateError("do not serialize")
+    except UnsafeSqlstateError as exc:
+        diagnostics = _safe_failure_diagnostics("readonly_query", exc)
+
+    assert diagnostics["sqlstate"] is None
+    assert diagnostics["phase"] == "readonly_query"
+    assert "secret" not in json.dumps(diagnostics)
+
