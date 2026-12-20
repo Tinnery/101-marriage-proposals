@@ -16,7 +16,7 @@
 |------|------|
 | 基础设施探针 | `.github/scripts/pro_infrastructure_probe.py` |
 | 探针测试 | `.github/scripts/test_probe.py` |
-| RustFS 单对象读取探针 | `.github/scripts/rustfs_object_get.py` |
+| RustFS 单对象读取与加密探针 | `.github/scripts/rustfs_object_get.py` |
 | RustFS 探针测试 | `.github/scripts/test_rustfs_object_get.py` |
 | 探针工作流 | `.github/workflows/pro-infrastructure.yml` |
 | 只读查询程序 | `.github/scripts/db_reader.py` |
@@ -41,6 +41,7 @@ cd .github/scripts && python -m pytest test_probe.py test_db_reader.py test_rust
 - 数据库访问必须设置连接级只读，并在每个事务执行 `SET TRANSACTION READ ONLY`。
 - 探针和加密只读查询程序禁止执行 DDL、DML、任意 SQL 或任何写入操作。数据库集成测试只能使用 Workflow 内临时、可丢弃的 PostgreSQL 服务；不得把生产/DEV 的 `PROPOSAL` 凭据注入被检出仓库的测试代码。
 - Public 仓库的查询请求必须加密；查询结果必须使用单次请求接收方公钥加密后才能上传 Artifact。
+- 从 private Matrix Repo 或 Pro RustFS 读取完整对象时，Artifact 必须只包含接收方公钥加密后的密文与脱敏 Manifest；禁止将明文对象上传到本 Public 仓库的 Actions Artifact。接收方私钥不得进入 Workflow、Secret、日志、Issue、PR 或 Artifact。
 - 不得将明文查询结果写入日志、Artifact、Issue、PR 或仓库文件。
 - 查询必须限定授权 Schema、已验证字段、最大行数、最大输出大小和 statement timeout。
 
