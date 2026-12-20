@@ -166,7 +166,9 @@ def test_read_table_runs_annual_report_pit_reconciliation_as_fixed_readonly_aggr
     calls = [call.args[0] for call in conn.execute.call_args_list]
     assert calls[0] == "SET TRANSACTION READ ONLY"
     assert calls[1] == "SET LOCAL statement_timeout = '60s'"
-    assert calls[-1] == db_reader.ANNUAL_REPORT_PIT_RECONCILIATION_SQL
+    from annual_report_pit_reconciliation import ANNUAL_REPORT_PIT_RECONCILIATION_SQL
+
+    assert calls[-1] == ANNUAL_REPORT_PIT_RECONCILIATION_SQL
     assert "GROUP BY report_year, period" in calls[-1]
     assert result["row_count"] == 1
     assert result["rows"] == rows
