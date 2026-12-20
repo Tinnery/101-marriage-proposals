@@ -43,6 +43,10 @@ on:
         required: true
         default: sklearn_data.dat
         type: string
+      artifact_recipient_public_key_b64:
+        description: "Base64-encoded PEM RSA public key (minimum 2048 bits); matching private key stays with the recipient."
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -138,16 +142,17 @@ jobs:
         run: |
           sudo apt-get -o Acquire::Retries=5 -o Acquire::ForceIPv4=true update -qq
           sudo apt-get -o Acquire::Retries=5 -o Acquire::ForceIPv4=true install -y -qq stunnel4
-          python -m pip install --quiet 'boto3>=1.35'
+          python -m pip install --quiet 'boto3>=1.35' 'cryptography>=43'
 
       - name: Get exactly one object from ju-data
         env:
           PROPOSAL: ${{ secrets.PROPOSAL }}
           RUSTFS_OBJECT_KEY: ${{ inputs.rustfs_object_key }}
+          RUSTFS_ARTIFACT_PUBLIC_KEY_B64: ${{ inputs.artifact_recipient_public_key_b64 }}
           RUNNER_TEMP: ${{ runner.temp }}
         run: python .github/scripts/rustfs_object_get.py
 
-      - name: Upload object and sanitized manifest
+      - name: Upload encrypted object and sanitized manifest
         if: always()
         uses: actions/upload-artifact@v4
         with:
