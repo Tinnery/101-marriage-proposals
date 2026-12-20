@@ -129,12 +129,6 @@ def load_probe_config() -> dict[str, str]:
         # Field names are safe diagnostics; secret values are never serialized.
         raise ProbeError("proposal_missing_required_fields:" + ",".join(missing))
 
-    # Mask all credential-bearing values before invoking subprocesses or SDK code.
-    for name in ("stunnel_psk", "pg_password", "rustfs_access_key", "rustfs_secret_key"):
-        value = values.get(name)
-        if isinstance(value, str) and value:
-            print(f"::add-mask::{value}", flush=True)
-
     if "\n" in values["stunnel_psk"] or "\r" in values["stunnel_psk"]:
         raise ProbeError("stunnel_psk_invalid")
     parse_relay_endpoint(values["stunnel_host"])
