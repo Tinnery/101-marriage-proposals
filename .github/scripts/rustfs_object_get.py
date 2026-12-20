@@ -372,11 +372,15 @@ def main() -> int:
         phase = "stunnel_start"
         with tempfile.TemporaryDirectory(prefix="101-rustfs-get-") as tmp:
             process = start_rustfs_stunnel(config, Path(tmp))
-            phase = "s3_client_creation"
-            client = create_s3_client(config)
-            phase = "get_object"
-            metadata = download_one_object(client, object_key, output_dir)
-            phase = "completed"
+            try:
+                phase = "s3_client_creation"
+                client = create_s3_client(config)
+                phase = "get_object"
+                metadata = download_one_object(client, object_key, output_dir)
+                phase = "completed"
+            finally:
+                terminate_stunnel(process)
+                process = None
 
         result = {
             "schema_version": "rustfs-single-object-get.v1",
