@@ -16,6 +16,8 @@
 |------|------|
 | 基础设施探针 | `.github/scripts/pro_infrastructure_probe.py` |
 | 探针测试 | `.github/scripts/test_probe.py` |
+| RustFS 单对象读取探针 | `.github/scripts/rustfs_object_get.py` |
+| RustFS 探针测试 | `.github/scripts/test_rustfs_object_get.py` |
 | 探针工作流 | `.github/workflows/pro-infrastructure.yml` |
 | 只读查询程序 | `.github/scripts/db_reader.py` |
 | 只读查询测试 | `.github/scripts/test_db_reader.py` |
@@ -25,7 +27,7 @@
 测试执行：
 
 ```bash
-cd .github/scripts && python -m pytest test_probe.py test_db_reader.py test_matrix_dev.py -v
+cd .github/scripts && python -m pytest test_probe.py test_db_reader.py test_rustfs_object_get.py test_matrix_dev.py -v
 ```
 
 ## C. 数据库安全
