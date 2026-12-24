@@ -224,6 +224,12 @@ jobs:
         id: indicators
         if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full') }}
         working-directory: ${{ runner.temp }}/matrix-dev/repos/nooshare-indicators
+        env:
+          # Runs the CPO forward migration, preserves legacy rows/indexes, and
+          # proves the downgrade guard on this job's disposable PostgreSQL.
+          CPO_MIGRATION_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+          CPO_MIGRATION_TEST_DISPOSABLE: '1'
+          CPO_REQUIRE_MIGRATION_TESTS: '1'
         run: |
           python -m pip install --quiet -e '.[dev]'
           python -m pytest tests/ -v
@@ -237,7 +243,162 @@ jobs:
         working-directory: ${{ runner.temp }}/matrix-dev/repos/nooshare-indicators/compute/indicators
         env:
           ZSCORE_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
-        run: go test ./... -run TestZscoreProducerAgainstDisposablePostgres -v
+          CPO_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+          CPO_TEST_DISPOSABLE: '1'
+          CPO_REQUIRE_DB_TESTS: '1'
+        run: |
+          set -euo pipefail
+          go test ./... -run TestZscoreProducerAgainstDisposablePostgres -v
+          go test ./... -run '^TestCPOFeatureProducerAgainstDisposablePostgres
+      - name: Unit tests — Backtest
+        id: backtest
+        if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full') }}
+        working-directory: ${{ runner.temp }}/matrix-dev/repos/nooshare-backtest
+        run: |
+          python -m pip install --quiet -e '.[dev]'
+          python -m pytest tests/ -v
+
+      - name: Unit tests — Strategy
+        id: strategy
+        if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full') }}
+        working-directory: ${{ runner.temp }}/matrix-dev/repos/nooshare-strategy
+        run: |
+          python -m pip install --quiet -e ../nooshare-backtest
+          python -m pip install --quiet -e '.[dev]'
+          python -m pytest tests/ -v --ignore=tests/integration
+
+      - name: Install cross-repo integration dependencies
+        if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'quant-db-integration' || steps.request.outputs.profile == 'full') }}
+        working-directory: ${{ runner.temp }}/matrix-dev/repos/nooshare-strategy
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ../nooshare-backtest
+          python -m pip install -e ../nooshare-warehouse
+          python -m pip install -e ../nooshare-indicators
+          python -m pip install -e '.[dev]'
+
+      - name: Cross-repo PostgreSQL integration — Strategy / Backtest / Warehouse / Indicators
+        id: cross_repo_db
+        if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'quant-db-integration' || steps.request.outputs.profile == 'full') }}
+        working-directory: ${{ runner.temp }}/matrix-dev/repos/nooshare-strategy
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: '5432'
+          PGUSER: postgres
+          PGPASSWORD: postgres
+          BACKTEST_REQUIRE_DB: '1'
+          STRATEGY_REQUIRE_DB: '1'
+          WAREHOUSE_TEST_PG_USER: postgres
+          WAREHOUSE_TEST_PG_HOST: 127.0.0.1
+          WAREHOUSE_TEST_PG_PORT: '5432'
+          WAREHOUSE_TEST_PG_PASSWORD: postgres
+          warehouse_pg_user: postgres
+          warehouse_pg_password: postgres
+        run: |
+          set -euo pipefail
+          python -m pytest tests/integration tests/infrastructure/test_universe_dataset_persistence.py \
+            -v --junitxml="${RUNNER_TEMP}/matrix-dev/quant-db-integration.xml"
+          python - <<'PY'
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+          path = os.path.join(os.environ["RUNNER_TEMP"], "matrix-dev", "quant-db-integration.xml")
+          root = ET.parse(path).getroot()
+          suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+          counts = {
+              key: sum(int(suite.get(key, "0")) for suite in suites)
+              for key in ("tests", "skipped", "failures", "errors")
+          }
+          print("Cross-repo integration counts:", counts)
+          if counts["tests"] == 0 or counts["skipped"] or counts["failures"] or counts["errors"]:
+              sys.exit("cross-repo integration must execute tests with zero skips, failures and errors")
+          PY
+
+      - name: Publish job summary
+        if: always()
+        run: |
+          {
+            echo "## NooShare Matrix Dev Gateway"
+            echo
+            echo "Profile: ${{ steps.request.outputs.profile }}"
+            echo
+            echo "| Repository suite | Outcome |"
+            echo "|---|---|"
+            echo "| Source checkout | ${{ steps.checkout.outcome }} |"
+            echo "| Acquisition | ${{ steps.acquisition.outcome }} |"
+            echo "| Ingestion | ${{ steps.ingestion.outcome }} |"
+            echo "| Warehouse unit | ${{ steps.warehouse.outcome }} |"
+            echo "| Warehouse disposable migration | ${{ steps.warehouse_migration.outcome }} |"
+            echo "| Topology | ${{ steps.topology.outcome }} |"
+            echo "| Indicators | ${{ steps.indicators.outcome }} |"
+            echo "| Indicators PostgreSQL producer integration | ${{ steps.indicators_db.outcome }} |"
+            echo "| Backtest | ${{ steps.backtest.outcome }} |"
+            echo "| Strategy | ${{ steps.strategy.outcome }} |"
+            echo "| Cross-repo PostgreSQL integration | ${{ steps.cross_repo_db.outcome }} |"
+            echo
+            echo "Private source is checked out directly into this ephemeral runner. No source Artifact is uploaded."
+            echo "Only the checkout step receives MATRIX_REPO_READ_TOKEN. Test steps receive no Matrix token, PROPOSAL or DB reader key."
+          } >> "$GITHUB_STEP_SUMMARY"
+          source_manifest_b64="${{ steps.checkout.outputs.source_manifest_b64 }}"
+          if [ -n "$source_manifest_b64" ]; then
+            python - "$source_manifest_b64" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import base64
+          import json
+          import sys
+          data = json.loads(base64.b64decode(sys.argv[1]))
+          print()
+          print("### Exact source revisions")
+          print()
+          print("| Repository | Commit SHA | Tracked files | Fixture paths |")
+          print("|---|---|---:|---:|")
+          for repo in data["repositories"]:
+              print(
+                  f"| {repo['repository']} | {repo['commit']} | "
+                  f"{repo['tracked_file_count']} | {repo['fixture_path_count']} |"
+              )
+          print()
+          print(f"Source lock SHA-256: {data['source_lock_sha256']}")
+          PY
+          elif [ "${{ steps.checkout.outcome }}" = "success" ]; then
+            echo "Source checkout succeeded; manifest output was unavailable. See the checkout log for verified commit SHAs." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Source checkout did not complete; no repository revisions were executed." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          python - "${RUNNER_TEMP}/matrix-dev/warehouse-migration.xml" "${RUNNER_TEMP}/matrix-dev/quant-db-integration.xml" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          from pathlib import Path
+          import sys
+          import xml.etree.ElementTree as ET
+
+          sys.path.insert(0, ".github/scripts")
+          from matrix_dev import read_junit_summary
+
+          reports = (
+              ("Warehouse disposable migration", Path(sys.argv[1])),
+              ("Cross-repo PostgreSQL integration", Path(sys.argv[2])),
+          )
+          print()
+          print("### Disposable PostgreSQL test details")
+          print()
+          print("| Suite | Tests | Passed | Skipped | Failures | Errors |")
+          print("|---|---:|---:|---:|---:|---:|")
+          for label, path in reports:
+              if not path.is_file():
+                  print(f"| {label} | not_run | — | — | — | — |")
+                  continue
+              try:
+                  summary = read_junit_summary(path)
+              except (OSError, ET.ParseError, ValueError) as exc:
+                  print(f"| {label} | invalid JUnit ({type(exc).__name__}) | — | — | — | — |")
+                  continue
+              print(
+                  f"| {label} | {summary['tests']} | {summary['passed']} | "
+                  f"{summary['skipped']} | {summary['failures']} | {summary['errors']} |"
+              )
+              for case in summary["failed_tests"]:
+                  print(f"  - Failed case: `{case}`")
+          PY
+ -v
 
       - name: Unit tests — Backtest
         id: backtest
