@@ -249,7 +249,7 @@ jobs:
         run: |
           set -euo pipefail
           go test ./... -run TestZscoreProducerAgainstDisposablePostgres -v
-          go test ./... -run TestCPOFeatureProducerAgainstDisposablePostgres -v
+          go test -buildvcs=true ./... -run TestCPOFeatureProducerAgainstDisposablePostgres -v
       - name: Unit tests — Backtest
         id: backtest
         if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full') }}
