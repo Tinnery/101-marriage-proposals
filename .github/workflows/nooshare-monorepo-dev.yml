@@ -84,6 +84,12 @@ jobs:
         working-directory: ${{ runner.temp }}/nooshare-monorepo
         run: python3 tools/verify_sync.py
 
+      - name: Verify NooShare source manifests
+        id: source_manifest
+        if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' }}
+        working-directory: ${{ runner.temp }}/nooshare-monorepo
+        run: python3 tools/verify_sync.py
+
       - name: Acquisition unit tests and Ju notebook syntax
         id: acquisition
         if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && steps.sync_manifest.outcome == 'success' && (steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full') }}
@@ -326,6 +332,7 @@ jobs:
             echo "| Suite | Outcome |"
             echo "|---|---|"
             echo "| Pinned checkout | ${{ steps.checkout.outcome }} |"
+            echo "| Source revision manifests | ${{ steps.source_manifest.outcome }} |"
             echo "| Source manifest integrity | ${{ steps.sync_manifest.outcome }} |"
             echo "| Acquisition and Ju notebook static validation | ${{ steps.acquisition.outcome }} |"
             echo "| Ingestion (PostgreSQL 18) | ${{ steps.ingestion.outcome }} |"
