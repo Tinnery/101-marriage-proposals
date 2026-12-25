@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: nooshare-monorepo-dev-\${{ github.event.issue.number || github.run_id }}
+  group: nooshare-monorepo-dev-${{ github.event.issue.number || github.run_id }}
   cancel-in-progress: false
 
 jobs:
@@ -75,13 +75,13 @@ jobs:
       - name: Checkout exact NooShare monorepo commit
         id: checkout
         env:
-          MATRIX_REPO_READ_TOKEN: \${{ secrets.MATRIX_REPO_READ_TOKEN }}
+          MATRIX_REPO_READ_TOKEN: ${{ secrets.MATRIX_REPO_READ_TOKEN }}
         run: python .github/scripts/nooshare_monorepo_dev.py checkout
 
       - name: Acquisition unit tests and Ju notebook syntax
         id: acquisition
-        if: \${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full') }}
-        working-directory: \${{ runner.temp }}/nooshare-monorepo
+        if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full') }}
+        working-directory: ${{ runner.temp }}/nooshare-monorepo
         run: |
           set -euo pipefail
           cd modules/acquisition/tong/tong-acquisition
@@ -96,7 +96,7 @@ jobs:
           cd ../cninfo
           uv sync --frozen --group dev
           uv run --frozen pytest -q
-          cd ../../
+          cd ../../../
           python - <<'PY'
           import ast
           import json
@@ -126,8 +126,8 @@ jobs:
 
       - name: Ingestion unit and PostgreSQL integration tests
         id: ingestion
-        if: \${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full') }}
-        working-directory: \${{ runner.temp }}/nooshare-monorepo/modules/ingestion
+        if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full') }}
+        working-directory: ${{ runner.temp }}/nooshare-monorepo/modules/ingestion
         env:
           INGEST_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5433/ingestion_test?sslmode=disable
           INGEST_LISTING_TEST_ADMIN_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5433/postgres?sslmode=disable
@@ -136,8 +136,8 @@ jobs:
 
       - name: nooshare_db unit tests and distribution build
         id: nooshare_db
-        if: \${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full') }}
-        working-directory: \${{ runner.temp }}/nooshare-monorepo/modules/nooshare_db
+        if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full') }}
+        working-directory: ${{ runner.temp }}/nooshare-monorepo/modules/nooshare_db
         run: |
           uv sync --extra dev --locked
           uv run pytest -q
@@ -145,8 +145,8 @@ jobs:
 
       - name: nooshare_db disposable PostgreSQL integration
         id: nooshare_db_postgres
-        if: \${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'quant-db-integration' || steps.request.outputs.profile == 'full') }}
-        working-directory: \${{ runner.temp }}/nooshare-monorepo/modules/nooshare_db
+        if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'quant-db-integration' || steps.request.outputs.profile == 'full') }}
+        working-directory: ${{ runner.temp }}/nooshare-monorepo/modules/nooshare_db
         env:
           WAREHOUSE_TEST_PG_HOST: 127.0.0.1
           WAREHOUSE_TEST_PG_PORT: '5432'
@@ -159,13 +159,13 @@ jobs:
         run: |
           set -euo pipefail
           uv sync --extra dev --locked
-          uv run pytest -q --junitxml="\${{ runner.temp }}/nooshare-monorepo/nooshare-db-postgres.xml"
+          uv run pytest -q --junitxml="${{ runner.temp }}/nooshare-monorepo/nooshare-db-postgres.xml"
           uv build
 
       - name: Indicators Python and Go tests
         id: indicators
-        if: \${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full') }}
-        working-directory: \${{ runner.temp }}/nooshare-monorepo/modules/indicators
+        if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full') }}
+        working-directory: ${{ runner.temp }}/nooshare-monorepo/modules/indicators
         env:
           CPO_MIGRATION_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
           CPO_MIGRATION_TEST_DISPOSABLE: '1'
@@ -179,8 +179,8 @@ jobs:
 
       - name: Indicators PostgreSQL producer integration
         id: indicators_db
-        if: \${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full') }}
-        working-directory: \${{ runner.temp }}/nooshare-monorepo/modules/indicators/compute/indicators
+        if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full') }}
+        working-directory: ${{ runner.temp }}/nooshare-monorepo/modules/indicators/compute/indicators
         env:
           ZSCORE_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
           CPO_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
@@ -193,8 +193,8 @@ jobs:
 
       - name: Backtest unit tests
         id: backtest
-        if: \${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full') }}
-        working-directory: \${{ runner.temp }}/nooshare-monorepo/modules/backtest
+        if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full') }}
+        working-directory: ${{ runner.temp }}/nooshare-monorepo/modules/backtest
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
@@ -202,16 +202,16 @@ jobs:
 
       - name: Strategy unit and contract tests
         id: strategy
-        if: \${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full') }}
-        working-directory: \${{ runner.temp }}/nooshare-monorepo/modules/strategy
+        if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full') }}
+        working-directory: ${{ runner.temp }}/nooshare-monorepo/modules/strategy
         run: |
           uv sync --frozen --extra dev
           uv run --frozen pytest tests/ -q --ignore=tests/integration
 
       - name: Backtest PostgreSQL execution and ledger integration
         id: backtest_db
-        if: \${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'quant-db-integration' || steps.request.outputs.profile == 'full') }}
-        working-directory: \${{ runner.temp }}/nooshare-monorepo
+        if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'quant-db-integration' || steps.request.outputs.profile == 'full') }}
+        working-directory: ${{ runner.temp }}/nooshare-monorepo
         env:
           PGHOST: 127.0.0.1
           PGPORT: '5432'
@@ -239,7 +239,7 @@ jobs:
           warehouse_pg_database=backtest_ci \
           python -m alembic upgrade head
           cd ../backtest
-          pytest tests/integration --ignore=tests/integration/test_cross_repo_integration.py -q --junitxml="\${{ runner.temp }}/nooshare-monorepo/backtest-postgres.xml"
+          pytest tests/integration --ignore=tests/integration/test_cross_repo_integration.py -q --junitxml="${{ runner.temp }}/nooshare-monorepo/backtest-postgres.xml"
           python - <<'PY'
           import os
           import sys
@@ -257,8 +257,8 @@ jobs:
 
       - name: Strategy to Backtest cross-module PostgreSQL integration
         id: cross_repo_db
-        if: \${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'quant-db-integration' || steps.request.outputs.profile == 'full') }}
-        working-directory: \${{ runner.temp }}/nooshare-monorepo
+        if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'quant-db-integration' || steps.request.outputs.profile == 'full') }}
+        working-directory: ${{ runner.temp }}/nooshare-monorepo
         env:
           PGHOST: 127.0.0.1
           PGPORT: '5432'
@@ -281,7 +281,7 @@ jobs:
           pip install -e ./modules/nooshare_db
           pip install -e "./modules/strategy[dev]"
           cd modules/strategy
-          pytest tests/integration tests/infrastructure/test_universe_dataset_persistence.py -q --junitxml="\${{ runner.temp }}/nooshare-monorepo/strategy-postgres.xml"
+          pytest tests/integration tests/infrastructure/test_universe_dataset_persistence.py -q --junitxml="${{ runner.temp }}/nooshare-monorepo/strategy-postgres.xml"
           python - <<'PY'
           import os
           import sys
@@ -303,23 +303,23 @@ jobs:
           {
             echo "## NooShare Monorepo Dev Gateway"
             echo
-            echo "Profile: \${{ steps.request.outputs.profile }}"
+            echo "Profile: ${{ steps.request.outputs.profile }}"
             echo
-            echo "Commit: \${{ steps.request.outputs.commit_sha }}"
+            echo "Commit: ${{ steps.request.outputs.commit_sha }}"
             echo
             echo "| Suite | Outcome |"
             echo "|---|---|"
-            echo "| Pinned checkout | \${{ steps.checkout.outcome }} |"
-            echo "| Acquisition and Ju notebook static validation | \${{ steps.acquisition.outcome }} |"
-            echo "| Ingestion (PostgreSQL 18) | \${{ steps.ingestion.outcome }} |"
-            echo "| nooshare_db / Warehouse / Topology | \${{ steps.nooshare_db.outcome }} |"
-            echo "| nooshare_db PostgreSQL integration | \${{ steps.nooshare_db_postgres.outcome }} |"
-            echo "| Indicators Python / Go | \${{ steps.indicators.outcome }} |"
-            echo "| Indicators PostgreSQL producers | \${{ steps.indicators_db.outcome }} |"
-            echo "| Backtest | \${{ steps.backtest.outcome }} |"
-            echo "| Strategy | \${{ steps.strategy.outcome }} |"
-            echo "| Backtest PostgreSQL | \${{ steps.backtest_db.outcome }} |"
-            echo "| Strategy → Backtest PostgreSQL | \${{ steps.cross_repo_db.outcome }} |"
+            echo "| Pinned checkout | ${{ steps.checkout.outcome }} |"
+            echo "| Acquisition and Ju notebook static validation | ${{ steps.acquisition.outcome }} |"
+            echo "| Ingestion (PostgreSQL 18) | ${{ steps.ingestion.outcome }} |"
+            echo "| nooshare_db / Warehouse / Topology | ${{ steps.nooshare_db.outcome }} |"
+            echo "| nooshare_db PostgreSQL integration | ${{ steps.nooshare_db_postgres.outcome }} |"
+            echo "| Indicators Python / Go | ${{ steps.indicators.outcome }} |"
+            echo "| Indicators PostgreSQL producers | ${{ steps.indicators_db.outcome }} |"
+            echo "| Backtest | ${{ steps.backtest.outcome }} |"
+            echo "| Strategy | ${{ steps.strategy.outcome }} |"
+            echo "| Backtest PostgreSQL | ${{ steps.backtest_db.outcome }} |"
+            echo "| Strategy → Backtest PostgreSQL | ${{ steps.cross_repo_db.outcome }} |"
             echo
             echo "Private source remains on the ephemeral runner. No source Artifact is uploaded."
             echo "Only the checkout step receives MATRIX_REPO_READ_TOKEN; test steps receive no Matrix token, PROPOSAL or DB reader key."
