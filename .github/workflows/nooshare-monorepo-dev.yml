@@ -140,7 +140,9 @@ jobs:
         working-directory: ${{ runner.temp }}/nooshare-monorepo/modules/nooshare_db
         run: |
           uv sync --extra dev --locked
-          uv run pytest -q
+          # The three P0 migration lifecycle tests require PostgreSQL and are
+          # executed in the dedicated disposable-PostgreSQL step below.
+          uv run pytest -q --ignore=tests/test_warehouse_p0_migration.py
           uv build
 
       - name: nooshare_db disposable PostgreSQL integration
