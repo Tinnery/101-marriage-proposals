@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import base64
-import hashlib
 import json
 import os
 import re
@@ -139,7 +138,8 @@ def checkout(request: dict) -> int:
         "source_export_used": False,
         "private_source_artifact_uploaded": False,
     }
-    (root / "source-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    manifest_path = root.parent / "nooshare-monorepo-source-manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     encoded = base64.b64encode(
         json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).decode("ascii")
