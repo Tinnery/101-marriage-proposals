@@ -298,6 +298,7 @@ jobs:
           BACKTEST_REQUIRE_DB: '1'
           STRATEGY_REQUIRE_DB: '1'
           STRATEGY_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/backtest_ci
+          STRATEGY_TEST_DATABASE_DISPOSABLE: '1'
           WAREHOUSE_TEST_PG_USER: postgres
           WAREHOUSE_TEST_PG_HOST: 127.0.0.1
           WAREHOUSE_TEST_PG_PORT: '5432'
