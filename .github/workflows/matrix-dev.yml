@@ -6,6 +6,9 @@ on:
     paths:
       - '.github/scripts/matrix_dev.py'
       - '.github/scripts/test_matrix_dev.py'
+      - '.github/scripts/nooshare_monorepo_dev.py'
+      - '.github/scripts/test_nooshare_monorepo_dev.py'
+      - '.github/workflows/nooshare-monorepo-dev.yml'
       - '.github/scripts/db_reader.py'
       - '.github/scripts/test_db_reader.py'
       - '.github/workflows/matrix-dev.yml'
@@ -15,6 +18,9 @@ on:
     paths:
       - '.github/scripts/matrix_dev.py'
       - '.github/scripts/test_matrix_dev.py'
+      - '.github/scripts/nooshare_monorepo_dev.py'
+      - '.github/scripts/test_nooshare_monorepo_dev.py'
+      - '.github/workflows/nooshare-monorepo-dev.yml'
       - '.github/scripts/db_reader.py'
       - '.github/scripts/test_db_reader.py'
       - '.github/workflows/matrix-dev.yml'
@@ -66,6 +72,7 @@ jobs:
           .github/scripts/test_probe.py
           .github/scripts/test_db_reader.py
           .github/scripts/test_matrix_dev.py
+          .github/scripts/test_nooshare_monorepo_dev.py
           -v
 
   matrix-dev:

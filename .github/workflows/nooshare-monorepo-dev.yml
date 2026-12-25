@@ -1,0 +1,326 @@
+name: NooShare Monorepo Dev Gateway
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nooshare-monorepo-dev-${{ github.event.issue.number || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  monorepo-dev:
+    if: >-
+      github.event_name == 'issues' &&
+      github.event.action == 'opened' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.issue.user.login == 'Tinnery' &&
+      startsWith(github.event.issue.title, '[nooshare-monorepo]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment: dev-infrastructure
+    services:
+      postgres16:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+      postgres18:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ingestion_test
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d ingestion_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout 101 controller
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+
+      - name: Validate owner-issued request
+        id: request
+        run: python .github/scripts/nooshare_monorepo_dev.py validate
+
+      # The Matrix read token is exposed only to this one private-source checkout step.
+      - name: Checkout exact NooShare monorepo commit
+        id: checkout
+        env:
+          MATRIX_REPO_READ_TOKEN: ${{ secrets.MATRIX_REPO_READ_TOKEN }}
+        run: python .github/scripts/nooshare_monorepo_dev.py checkout
+
+      - name: Acquisition unit tests and Ju notebook syntax
+        id: acquisition
+        if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full') }}
+        working-directory: ${{ runner.temp }}/nooshare-monorepo
+        run: |
+          set -euo pipefail
+          cd modules/acquisition/tong/tong-acquisition
+          uv sync --frozen --extra dev
+          uv run --frozen pytest -q
+          cd ../../finance
+          uv sync --frozen --extra dev
+          uv run --frozen pytest -q
+          cd ../capital
+          uv sync --frozen --group dev
+          uv run --frozen pytest -q
+          cd ../cninfo
+          uv sync --frozen --group dev
+          uv run --frozen pytest -q
+          cd ../../../
+          python - <<'PY'
+          import ast
+          import json
+          from pathlib import Path
+
+          notebooks = sorted(Path("modules/acquisition/ju/notebooks").glob("*.ipynb"))
+          if not notebooks:
+              raise SystemExit("No Ju notebooks found; refusing an empty validation run")
+          code_cells = 0
+          for path in notebooks:
+              notebook = json.loads(path.read_text(encoding="utf-8"))
+              if notebook.get("nbformat") != 4 or not isinstance(notebook.get("cells"), list):
+                  raise SystemExit(f"{path}: invalid nbformat-4 notebook structure")
+              for index, cell in enumerate(notebook["cells"]):
+                  if cell.get("cell_type") != "code":
+                      continue
+                  source = cell.get("source", "")
+                  source = "".join(source) if isinstance(source, list) else source
+                  ast.parse(source, filename=f"{path}:cell[{index}]")
+                  if cell.get("execution_count") is not None or cell.get("outputs"):
+                      raise SystemExit(f"{path}:cell[{index}] contains committed execution output")
+                  code_cells += 1
+          if code_cells == 0:
+              raise SystemExit("No Python code cells found; refusing an empty validation run")
+          print(f"validated {len(notebooks)} Ju notebooks and {code_cells} Python code cells")
+          PY
+
+      - name: Ingestion unit and PostgreSQL integration tests
+        id: ingestion
+        if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full') }}
+        working-directory: ${{ runner.temp }}/nooshare-monorepo/modules/ingestion
+        env:
+          INGEST_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5433/ingestion_test?sslmode=disable
+          INGEST_LISTING_TEST_ADMIN_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5433/postgres?sslmode=disable
+          INGEST_REQUIRE_DB_TESTS: '1'
+        run: go test ./... -count=1 -p 1
+
+      - name: nooshare_db unit tests and distribution build
+        id: nooshare_db
+        if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full') }}
+        working-directory: ${{ runner.temp }}/nooshare-monorepo/modules/nooshare_db
+        run: |
+          uv sync --extra dev --locked
+          uv run pytest -q
+          uv build
+
+      - name: nooshare_db disposable PostgreSQL integration
+        id: nooshare_db_postgres
+        if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'quant-db-integration' || steps.request.outputs.profile == 'full') }}
+        working-directory: ${{ runner.temp }}/nooshare-monorepo/modules/nooshare_db
+        env:
+          WAREHOUSE_TEST_PG_HOST: 127.0.0.1
+          WAREHOUSE_TEST_PG_PORT: '5432'
+          WAREHOUSE_TEST_PG_USER: postgres
+          WAREHOUSE_TEST_PG_PASSWORD: postgres
+          warehouse_pg_host: 127.0.0.1
+          warehouse_pg_port: '5432'
+          warehouse_pg_user: postgres
+          warehouse_pg_password: postgres
+        run: |
+          set -euo pipefail
+          uv sync --extra dev --locked
+          uv run pytest -q --junitxml="${{ runner.temp }}/nooshare-monorepo/nooshare-db-postgres.xml"
+          uv build
+
+      - name: Indicators Python and Go tests
+        id: indicators
+        if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full') }}
+        working-directory: ${{ runner.temp }}/nooshare-monorepo/modules/indicators
+        env:
+          CPO_MIGRATION_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+          CPO_MIGRATION_TEST_DISPOSABLE: '1'
+          CPO_REQUIRE_MIGRATION_TESTS: '1'
+        run: |
+          uv sync --frozen --extra dev
+          uv run --frozen pytest -q
+          cd compute/indicators
+          go build ./...
+          go test ./... -count=1
+
+      - name: Indicators PostgreSQL producer integration
+        id: indicators_db
+        if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full') }}
+        working-directory: ${{ runner.temp }}/nooshare-monorepo/modules/indicators/compute/indicators
+        env:
+          ZSCORE_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+          CPO_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+          CPO_TEST_DISPOSABLE: '1'
+          CPO_REQUIRE_DB_TESTS: '1'
+        run: |
+          set -euo pipefail
+          go test ./... -run TestZscoreProducerAgainstDisposablePostgres -count=1 -v
+          go test -buildvcs=true ./... -run TestCPOFeatureProducerAgainstDisposablePostgres -count=1 -v
+
+      - name: Backtest unit tests
+        id: backtest
+        if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full') }}
+        working-directory: ${{ runner.temp }}/nooshare-monorepo/modules/backtest
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          pytest tests/ -q
+
+      - name: Strategy unit and contract tests
+        id: strategy
+        if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full') }}
+        working-directory: ${{ runner.temp }}/nooshare-monorepo/modules/strategy
+        run: |
+          uv sync --frozen --extra dev
+          uv run --frozen pytest tests/ -q --ignore=tests/integration
+
+      - name: Backtest PostgreSQL execution and ledger integration
+        id: backtest_db
+        if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'quant-db-integration' || steps.request.outputs.profile == 'full') }}
+        working-directory: ${{ runner.temp }}/nooshare-monorepo
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: '5432'
+          PGUSER: postgres
+          PGPASSWORD: postgres
+          BACKTEST_REQUIRE_DB: '1'
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/backtest_ci
+          WAREHOUSE_TEST_PG_USER: postgres
+          WAREHOUSE_TEST_PG_HOST: 127.0.0.1
+          WAREHOUSE_TEST_PG_PORT: '5432'
+          WAREHOUSE_TEST_PG_PASSWORD: postgres
+          warehouse_pg_user: postgres
+          warehouse_pg_password: postgres
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          pip install -e ./modules/indicators
+          pip install -e ./modules/nooshare_db
+          pip install -e "./modules/backtest[dev]"
+          psql "postgresql://postgres:postgres@127.0.0.1:5432/postgres" -v ON_ERROR_STOP=1 -c "CREATE DATABASE backtest_ci"
+          cd modules/nooshare_db
+          NOOSHARE_DB_URL=postgresql+psycopg://postgres:postgres@127.0.0.1:5432/backtest_ci \
+          NOOSHARE_DB_APPLY=1 \
+          NOOSHARE_DB_CONFIRM_DATABASE=backtest_ci \
+          warehouse_pg_database=backtest_ci \
+          python -m alembic upgrade head
+          cd ../backtest
+          pytest tests/integration --ignore=tests/integration/test_cross_repo_integration.py -q --junitxml="${{ runner.temp }}/nooshare-monorepo/backtest-postgres.xml"
+          python - <<'PY'
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+          path = os.path.join(os.environ["RUNNER_TEMP"], "nooshare-monorepo", "backtest-postgres.xml")
+          root = ET.parse(path).getroot()
+          suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+          cases = [case for suite in suites for case in suite.findall("testcase")]
+          skipped = sum(case.find("skipped") is not None for case in cases)
+          failed = sum(case.find("failure") is not None or case.find("error") is not None for case in cases)
+          print(f"Backtest PostgreSQL integration: tests={len(cases)} skipped={skipped} failed={failed}")
+          if not cases or skipped or failed:
+              sys.exit("Backtest PostgreSQL integration must run with zero skips and failures")
+          PY
+
+      - name: Strategy to Backtest cross-module PostgreSQL integration
+        id: cross_repo_db
+        if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && (steps.request.outputs.profile == 'quant-db-integration' || steps.request.outputs.profile == 'full') }}
+        working-directory: ${{ runner.temp }}/nooshare-monorepo
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: '5432'
+          PGUSER: postgres
+          PGPASSWORD: postgres
+          BACKTEST_REQUIRE_DB: '1'
+          STRATEGY_REQUIRE_DB: '1'
+          WAREHOUSE_TEST_PG_USER: postgres
+          WAREHOUSE_TEST_PG_HOST: 127.0.0.1
+          WAREHOUSE_TEST_PG_PORT: '5432'
+          WAREHOUSE_TEST_PG_PASSWORD: postgres
+          warehouse_pg_user: postgres
+          warehouse_pg_password: postgres
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          pip install uv
+          pip install -e ./modules/backtest
+          pip install -e ./modules/indicators
+          pip install -e ./modules/nooshare_db
+          pip install -e "./modules/strategy[dev]"
+          cd modules/strategy
+          pytest tests/integration tests/infrastructure/test_universe_dataset_persistence.py -q --junitxml="${{ runner.temp }}/nooshare-monorepo/strategy-postgres.xml"
+          python - <<'PY'
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+          path = os.path.join(os.environ["RUNNER_TEMP"], "nooshare-monorepo", "strategy-postgres.xml")
+          root = ET.parse(path).getroot()
+          suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+          cases = [case for suite in suites for case in suite.findall("testcase")]
+          skipped = sum(case.find("skipped") is not None for case in cases)
+          failed = sum(case.find("failure") is not None or case.find("error") is not None for case in cases)
+          print(f"Strategy cross-module PostgreSQL integration: tests={len(cases)} skipped={skipped} failed={failed}")
+          if not cases or skipped or failed:
+              sys.exit("Strategy cross-module PostgreSQL integration must run with zero skips and failures")
+          PY
+
+      - name: Publish job summary
+        if: always()
+        run: |
+          {
+            echo "## NooShare Monorepo Dev Gateway"
+            echo
+            echo "Profile: ${{ steps.request.outputs.profile }}"
+            echo
+            echo "Commit: ${{ steps.request.outputs.commit_sha }}"
+            echo
+            echo "| Suite | Outcome |"
+            echo "|---|---|"
+            echo "| Pinned checkout | ${{ steps.checkout.outcome }} |"
+            echo "| Acquisition and Ju notebook static validation | ${{ steps.acquisition.outcome }} |"
+            echo "| Ingestion (PostgreSQL 18) | ${{ steps.ingestion.outcome }} |"
+            echo "| nooshare_db / Warehouse / Topology | ${{ steps.nooshare_db.outcome }} |"
+            echo "| nooshare_db PostgreSQL integration | ${{ steps.nooshare_db_postgres.outcome }} |"
+            echo "| Indicators Python / Go | ${{ steps.indicators.outcome }} |"
+            echo "| Indicators PostgreSQL producers | ${{ steps.indicators_db.outcome }} |"
+            echo "| Backtest | ${{ steps.backtest.outcome }} |"
+            echo "| Strategy | ${{ steps.strategy.outcome }} |"
+            echo "| Backtest PostgreSQL | ${{ steps.backtest_db.outcome }} |"
+            echo "| Strategy → Backtest PostgreSQL | ${{ steps.cross_repo_db.outcome }} |"
+            echo
+            echo "Private source remains on the ephemeral runner. No source Artifact is uploaded."
+            echo "Only the checkout step receives MATRIX_REPO_READ_TOKEN; test steps receive no Matrix token, PROPOSAL or DB reader key."
+          } >> "$GITHUB_STEP_SUMMARY"
