@@ -98,16 +98,16 @@ jobs:
           set -euo pipefail
           cd modules/acquisition/tong/tong-acquisition
           uv sync --frozen --extra dev
-          uv run --frozen pytest -q
+          uv run --frozen pytest -q -rs
           cd ../../finance
           uv sync --frozen --extra dev
-          uv run --frozen pytest -q
+          uv run --frozen pytest -q -rs
           cd ../capital
           uv sync --frozen --group dev
-          uv run --frozen pytest -q
+          uv run --frozen pytest -q -rs
           cd ../cninfo
           uv sync --frozen --group dev
-          uv run --frozen pytest -q
+          uv run --frozen pytest -q -rs
           cd ../../../
           python - <<'PY'
           import ast
@@ -154,7 +154,7 @@ jobs:
           uv sync --extra dev --locked
           # The three P0 migration lifecycle tests require PostgreSQL and are
           # executed in the dedicated disposable-PostgreSQL step below.
-          uv run pytest -q --ignore=tests/test_warehouse_p0_migration.py
+          uv run pytest -q -rs --ignore=tests/test_warehouse_p0_migration.py
           uv build
 
       - name: nooshare_db disposable PostgreSQL integration
@@ -173,7 +173,7 @@ jobs:
         run: |
           set -euo pipefail
           uv sync --extra dev --locked
-          uv run pytest -q --junitxml="${{ runner.temp }}/nooshare-db-postgres.xml"
+          uv run pytest -q -rs --junitxml="${{ runner.temp }}/nooshare-db-postgres.xml"
           uv build
 
       - name: Indicators Python and Go tests
@@ -186,7 +186,7 @@ jobs:
           CPO_REQUIRE_MIGRATION_TESTS: '1'
         run: |
           uv sync --frozen --extra dev
-          uv run --frozen pytest -q
+          uv run --frozen pytest -q -rs
           cd compute/indicators
           go build ./...
           go test ./... -count=1
@@ -212,7 +212,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
-          pytest tests/ -q
+          pytest tests/ -q -rs
 
       - name: Strategy unit and contract tests
         id: strategy
@@ -220,7 +220,7 @@ jobs:
         working-directory: ${{ runner.temp }}/nooshare-monorepo/modules/strategy
         run: |
           uv sync --frozen --extra dev
-          uv run --frozen pytest tests/ -q --ignore=tests/integration
+          uv run --frozen pytest tests/ -q -rs --ignore=tests/integration
 
       - name: Backtest PostgreSQL execution and ledger integration
         id: backtest_db
@@ -253,7 +253,7 @@ jobs:
           warehouse_pg_database=backtest_ci \
           python -m alembic upgrade head
           cd ../backtest
-          pytest tests/integration --ignore=tests/integration/test_cross_repo_integration.py -q --junitxml="${{ runner.temp }}/backtest-postgres.xml"
+          pytest tests/integration --ignore=tests/integration/test_cross_repo_integration.py -q -rs --junitxml="${{ runner.temp }}/backtest-postgres.xml"
           python - <<'PY'
           import os
           import sys
@@ -303,7 +303,7 @@ jobs:
             exit 1
           fi
           cd modules/strategy
-          pytest tests/integration tests/infrastructure/test_universe_dataset_persistence.py -q --junitxml="${{ runner.temp }}/strategy-postgres.xml"
+          pytest tests/integration tests/infrastructure/test_universe_dataset_persistence.py -q -rs --junitxml="${{ runner.temp }}/strategy-postgres.xml"
           python - <<'PY'
           import os
           import sys
@@ -324,6 +324,8 @@ jobs:
         run: |
           {
             echo "## NooShare Monorepo Dev Gateway"
+            echo
+            echo "Pytest skip reasons are emitted with -rs. Skipped tests are not counted as passed."
             echo
             echo "Profile: ${{ steps.request.outputs.profile }}"
             echo
