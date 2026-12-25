@@ -220,7 +220,7 @@ jobs:
         working-directory: ${{ runner.temp }}/nooshare-monorepo/modules/strategy
         run: |
           uv sync --frozen --extra dev
-          uv run --frozen pytest tests/ -q -rs -rs --ignore=tests/integration
+          uv run --frozen pytest tests/ -q -rs --ignore=tests/integration
 
       - name: Backtest PostgreSQL execution and ledger integration
         id: backtest_db
