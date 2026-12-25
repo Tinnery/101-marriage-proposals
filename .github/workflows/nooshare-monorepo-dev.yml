@@ -136,13 +136,30 @@ jobs:
           print(f"validated {len(notebooks)} Ju notebooks and {code_cells} Python code cells")
           PY
 
+      - name: Provision Warehouse schema for Ingestion Finance integration
+        id: ingestion_finance_schema
+        if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && steps.sync_manifest.outcome == 'success' && (steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full') }}
+        working-directory: ${{ runner.temp }}/nooshare-monorepo/modules/nooshare_db
+        env:
+          PGPASSWORD: postgres
+        run: |
+          set -euo pipefail
+          uv sync --extra dev --locked
+          psql --host 127.0.0.1 --port 5433 --username postgres --dbname postgres --set ON_ERROR_STOP=1 \
+            --command "CREATE DATABASE ingestion_warehouse_test"
+          NOOSHARE_DB_URL=postgresql+psycopg://postgres:postgres@127.0.0.1:5433/ingestion_warehouse_test \
+          NOOSHARE_DB_APPLY=1 \
+          NOOSHARE_DB_CONFIRM_DATABASE=ingestion_warehouse_test \
+          uv run python -m alembic upgrade head
+
       - name: Ingestion unit and PostgreSQL integration tests
         id: ingestion
-        if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && steps.sync_manifest.outcome == 'success' && (steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full') }}
+        if: ${{ always() && steps.request.outcome == 'success' && steps.checkout.outcome == 'success' && steps.sync_manifest.outcome == 'success' && steps.ingestion_finance_schema.outcome == 'success' && (steps.request.outputs.profile == 'unit' || steps.request.outputs.profile == 'full') }}
         working-directory: ${{ runner.temp }}/nooshare-monorepo/modules/ingestion
         env:
           INGEST_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5433/ingestion_test?sslmode=disable
           INGEST_LISTING_TEST_ADMIN_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5433/postgres?sslmode=disable
+          INGEST_FINANCE_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5433/ingestion_warehouse_test?sslmode=disable
           INGEST_REQUIRE_DB_TESTS: '1'
         run: go test ./... -count=1 -p 1
 
@@ -337,6 +354,7 @@ jobs:
             echo "| Source revision manifests | ${{ steps.source_manifest.outcome }} |"
             echo "| Source manifest integrity | ${{ steps.sync_manifest.outcome }} |"
             echo "| Acquisition and Ju notebook static validation | ${{ steps.acquisition.outcome }} |"
+            echo "| Ingestion Warehouse schema provision (PostgreSQL 18) | ${{ steps.ingestion_finance_schema.outcome }} |"
             echo "| Ingestion (PostgreSQL 18) | ${{ steps.ingestion.outcome }} |"
             echo "| nooshare_db / Warehouse / Topology | ${{ steps.nooshare_db.outcome }} |"
             echo "| nooshare_db PostgreSQL integration | ${{ steps.nooshare_db_postgres.outcome }} |"
