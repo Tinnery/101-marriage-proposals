@@ -276,13 +276,51 @@ jobs:
           warehouse_pg_password: postgres
         run: |
           set -euo pipefail
+          show_tree_status() {
+            local label="$1"
+            echo "===== GIT STATUS: ${label} ====="
+            git -C "${GITHUB_WORKSPACE}/nooshare-monorepo" status --porcelain=v1 --untracked-files=all || true
+          }
+          show_tree_status "before dependency installs"
           python -m pip install --upgrade pip
+          show_tree_status "after pip upgrade"
           pip install uv
+          show_tree_status "after uv install"
           pip install -e ./modules/backtest
+          show_tree_status "after backtest editable install"
           pip install -e ./modules/indicators
+          show_tree_status "after indicators editable install"
           pip install -e ./modules/nooshare_db
+          show_tree_status "after nooshare_db editable install"
           pip install -e "./modules/strategy[dev]"
+          show_tree_status "after strategy editable install"
           cd modules/strategy
+          python - <<'PY'
+          import os
+          import subprocess
+          from pathlib import Path
+          from nooshare_strategy.contract.artifact import build_plugin_artifact
+
+          repo = Path.cwd()
+          def show(label):
+              result = subprocess.run(
+                  ["git", "status", "--porcelain=v1", "--untracked-files=all"],
+                  cwd=repo, check=True, text=True, capture_output=True
+              )
+              print(f"===== STRATEGY TREE {label} =====")
+              print(result.stdout or "<clean>")
+
+          show("before standalone artifact build")
+          out = Path(os.environ["RUNNER_TEMP"]) / "strategy-clean-tree-probe"
+          out.mkdir(parents=True, exist_ok=True)
+          artifact = build_plugin_artifact(
+              "ci-clean-tree-probe", "0.0.0", contract_version="probe.v1",
+              output_dir=out, require_clean_tree=False
+          )
+          print(f"probe artifact sha256={artifact.sha256}")
+          show("after standalone artifact build")
+          PY
+          show_tree_status "after standalone artifact build"
           pytest tests/integration tests/infrastructure/test_universe_dataset_persistence.py -q --junitxml="${{ runner.temp }}/nooshare-monorepo/strategy-postgres.xml"
           python - <<'PY'
           import os
