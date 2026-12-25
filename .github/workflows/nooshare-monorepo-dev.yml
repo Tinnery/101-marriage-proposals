@@ -161,7 +161,7 @@ jobs:
         run: |
           set -euo pipefail
           uv sync --extra dev --locked
-          uv run pytest -q --junitxml="${{ runner.temp }}/nooshare-monorepo/nooshare-db-postgres.xml"
+          uv run pytest -q --junitxml="${{ runner.temp }}/nooshare-db-postgres.xml"
           uv build
 
       - name: Indicators Python and Go tests
@@ -241,12 +241,12 @@ jobs:
           warehouse_pg_database=backtest_ci \
           python -m alembic upgrade head
           cd ../backtest
-          pytest tests/integration --ignore=tests/integration/test_cross_repo_integration.py -q --junitxml="${{ runner.temp }}/nooshare-monorepo/backtest-postgres.xml"
+          pytest tests/integration --ignore=tests/integration/test_cross_repo_integration.py -q --junitxml="${{ runner.temp }}/backtest-postgres.xml"
           python - <<'PY'
           import os
           import sys
           import xml.etree.ElementTree as ET
-          path = os.path.join(os.environ["RUNNER_TEMP"], "nooshare-monorepo", "backtest-postgres.xml")
+          path = os.path.join(os.environ["RUNNER_TEMP"], "backtest-postgres.xml")
           root = ET.parse(path).getroot()
           suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
           cases = [case for suite in suites for case in suite.findall("testcase")]
@@ -276,57 +276,27 @@ jobs:
           warehouse_pg_password: postgres
         run: |
           set -euo pipefail
-          show_tree_status() {
-            local label="$1"
-            echo "===== GIT STATUS: ${label} ====="
-            git -C "${RUNNER_TEMP}/nooshare-monorepo" status --porcelain=v1 --untracked-files=all || true
-          }
-          show_tree_status "before dependency installs"
           python -m pip install --upgrade pip
-          show_tree_status "after pip upgrade"
           pip install uv
-          show_tree_status "after uv install"
           pip install -e ./modules/backtest
-          show_tree_status "after backtest editable install"
           pip install -e ./modules/indicators
-          show_tree_status "after indicators editable install"
           pip install -e ./modules/nooshare_db
-          show_tree_status "after nooshare_db editable install"
           pip install -e "./modules/strategy[dev]"
-          show_tree_status "after strategy editable install"
+          # All build/test reports and manifests must stay outside the pinned
+          # source tree; Strategy verifies the full monorepo checkout is clean.
+          status="$(git -C "${RUNNER_TEMP}/nooshare-monorepo" status --porcelain=v1 --untracked-files=all)"
+          if [[ -n "${status}" ]]; then
+            echo "Monorepo checkout is dirty before Strategy/Backtest integration:"
+            printf '%s\n' "${status}"
+            exit 1
+          fi
           cd modules/strategy
-          python - <<'PY'
-          import os
-          import subprocess
-          from pathlib import Path
-          from nooshare_strategy.contract.artifact import build_plugin_artifact
-
-          repo = Path.cwd()
-          def show(label):
-              result = subprocess.run(
-                  ["git", "status", "--porcelain=v1", "--untracked-files=all"],
-                  cwd=repo, check=True, text=True, capture_output=True
-              )
-              print(f"===== STRATEGY TREE {label} =====")
-              print(result.stdout or "<clean>")
-
-          show("before standalone artifact build")
-          out = Path(os.environ["RUNNER_TEMP"]) / "strategy-clean-tree-probe"
-          out.mkdir(parents=True, exist_ok=True)
-          artifact = build_plugin_artifact(
-              "ci-clean-tree-probe", "0.0.0", contract_version="probe.v1",
-              output_dir=out, require_clean_tree=False
-          )
-          print(f"probe artifact sha256={artifact.sha256}")
-          show("after standalone artifact build")
-          PY
-          show_tree_status "after standalone artifact build"
-          pytest tests/integration tests/infrastructure/test_universe_dataset_persistence.py -q --junitxml="${{ runner.temp }}/nooshare-monorepo/strategy-postgres.xml"
+          pytest tests/integration tests/infrastructure/test_universe_dataset_persistence.py -q --junitxml="${{ runner.temp }}/strategy-postgres.xml"
           python - <<'PY'
           import os
           import sys
           import xml.etree.ElementTree as ET
-          path = os.path.join(os.environ["RUNNER_TEMP"], "nooshare-monorepo", "strategy-postgres.xml")
+          path = os.path.join(os.environ["RUNNER_TEMP"], "strategy-postgres.xml")
           root = ET.parse(path).getroot()
           suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
           cases = [case for suite in suites for case in suite.findall("testcase")]
